@@ -1,0 +1,47 @@
+# Normalize line endings across developers
+* text=auto
+
+# Source & project text files
+*.c text
+*.cpp text
+*.h text
+*.hpp text
+*.inl text
+*.rc text
+*.rc2 text
+*.def text
+*.vsh text
+*.y text
+*.l text
+*.mk text
+*.txt text
+*.md text
+*.lta text
+*.but text
+*.reg text
+CMakeLists.txt text
+
+# Windows batch & VS legacy project files
+*.bat text eol=crlf
+*.dsp text eol=crlf
+*.dsw text eol=crlf
+*.vcproj text eol=crlf
+*.sln text eol=crlf
+
+# Shell scripts
+*.sh text eol=lf
+
+# Binary assets & prebuilt vendor libraries
+*.lib binary
+*.dll binary
+*.exe binary
+*.ico binary
+*.bmp binary
+*.tga binary
+*.dds binary
+*.dtx binary
+*.psd binary
+*.cur binary
+*.flc binary
+*.res binary
+*.db binary
