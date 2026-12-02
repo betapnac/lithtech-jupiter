@@ -116,6 +116,12 @@ void CParallelViewDef::SetupFrustumPlanes( CPlane *pPlanes )
 CPerspectiveViewDef::CPerspectiveViewDef()
 {
 	m_nViewType = PERSPECTIVE_VIEWTYPE;
+	m_fVertFOV = MATH_PI / 2.0f;
+	m_fHorzFOV = MATH_PI / 2.0f;
+	m_bUseAspectRatio = false;
+	m_fProjScale = 1.0f;
+	m_fAspectProjScale = 1.0f;
+	m_fCosCornerAngle = 0.4f;
 }
 
 //used to set the projection for the camera, this will calculate the
@@ -144,6 +150,17 @@ void CPerspectiveViewDef::SetupCamera(CReal fVertFOV, bool bUseAspect)
 
 	//now inidicate that we are using the aspect ratio
 	m_bUseAspectRatio = bUseAspect;
+
+	if(m_pInfo && m_pInfo->m_fWidth > 0.0f && m_pInfo->m_fHeight > 0.0f)
+	{
+		float tanH = m_pInfo->m_fHalfWidth / LTMAX(0.001f, m_fAspectProjScale);
+		float tanV = m_pInfo->m_fHalfHeight / LTMAX(0.001f, m_fProjScale);
+		m_fCosCornerAngle = 1.0f / (float)sqrt(1.0f + tanH * tanH + tanV * tanV);
+	}
+	else
+	{
+		m_fCosCornerAngle = 0.4f;
+	}
 }
 
 void CPerspectiveViewDef::UpdateSize()

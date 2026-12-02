@@ -77,9 +77,10 @@ void CRegionView::LoadProjFile( CAbstractIO &file )
 {
 	CRect		rect;
 	WORD		tempWord;
+	WORD		wLayoutVersion = 0;
 
 
-	file >> tempWord;	
+	file >> wLayoutVersion;	
 	file >> tempWord;	
 	file >> tempWord;	
 	file >> tempWord;	
@@ -91,6 +92,10 @@ void CRegionView::LoadProjFile( CAbstractIO &file )
 	file >> tempWord;	SetViewMode( (int)tempWord );
 
 	file >> FarZ();
+	if(wLayoutVersion == 0 && GetViewMode() == VM_PERSPECTIVE && FarZ() <= 20000.0f)
+	{
+		FarZ() = (float)GetApp()->GetOptions().GetDisplayOptions()->GetPerspectiveFarZ();
+	}
 
 	file >> Nav().Pos().x >> Nav().Pos().y >> Nav().Pos().z;
 	file >> Nav().Up().x >> Nav().Up().y >> Nav().Up().z;
@@ -110,9 +115,10 @@ void CRegionView::SaveProjFile( CAbstractIO &file )
 	CRect		rect;
 	WORD		tempWord;
 	
-	//output an empty header to be backwards compatible
-	tempWord = 0;
+	//output header version + empty padding to stay backwards compatible
+	tempWord = 1;
 	file << tempWord;		
+	tempWord = 0;
 	file << tempWord;
 	file << tempWord;
 	file << tempWord;

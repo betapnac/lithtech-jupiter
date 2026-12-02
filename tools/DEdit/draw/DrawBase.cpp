@@ -69,6 +69,7 @@ public:
 
 // Used to setup z and rhw.
 float g_A;
+float g_B;
 
 extern SDWORD g_MipMapOffset;
 
@@ -110,13 +111,15 @@ bool ClipPolyToPlaneTemplate(LTPlane *pPlane, T *pPoints, WORD &pointStart, WORD
 {
 	uint32	i, nInputPoints, nOutside;
 	uint32	iStart, iEnd;
-	CReal	pointDots[100], *pPointDot;
+	CReal	pointDots[512], *pPointDot;
 	T		*pInput, *pOutput, *pCurPoint;
-	bool	inCodes[100];
+	bool	inCodes[512];
 	bool	*pCurInCode;
 	CReal	t;
 	uint8	rParts[3], gParts[3], bParts[3];
 	
+	if(pointEnd <= pointStart || (pointEnd - pointStart) > 512)
+		return false;
 
 
 	// Find out where all the points are.
@@ -184,7 +187,8 @@ bool ClipPolyToPlaneTemplate(LTPlane *pPlane, T *pPoints, WORD &pointStart, WORD
 	pointStart	= pointEnd;
 	pointEnd	= pOutput - pPoints;
 
-	ASSERT( (pointEnd - pointStart) >= 3 );
+	if((pointEnd - pointStart) < 3)
+		return false;
 
 	return true;
 }
@@ -217,12 +221,13 @@ void DrawBase::Draw()
 	m_pView->InitLighting(LTVector(2, 3, 4), 0.1f);
 
 	// Init this for the z values.
-	nearZ = m_pView->ViewDef()->m_NearZ;
-	
-	//farZ = pRender->m_pView->ViewDef()->m_FarZ;	
-	farZ = 16000.0f; 
-	
-	g_A = farZ / (farZ - nearZ);
+	nearZ = LTMAX(m_pView->ViewDef()->m_NearZ, 0.1f);
+	farZ  = LTMAX(m_pView->ViewDef()->m_FarZ, nearZ + 10.0f);
+
+	double dNear = (double)nearZ;
+	double dFar  = (double)farZ;
+	g_A = (float)(dFar / (dFar - dNear));
+	g_B = (float)((dFar * dNear) / (dFar - dNear));
 
 	//setup the global MIP map offset
 	g_MipMapOffset = m_pDisplayOptions->GetMipMapOffset();
@@ -556,8 +561,10 @@ void DrawBase::DrawPolyLines(CEditPoly *pPoly, int xOffset, int yOffset, DWORD l
 
 					if(m_pView->IsPerspectiveViewType())
 					{
-						SetupVertPerspective(&verts[0], verts[0].m_Vec.x + xOffsetFloat, verts[0].m_Vec.y + yOffsetFloat, verts[0].m_Vec.z+zOffsetFloat, lineColor);
-						SetupVertPerspective(&verts[1], verts[1].m_Vec.x + xOffsetFloat, verts[1].m_Vec.y + yOffsetFloat, verts[1].m_Vec.z+zOffsetFloat, lineColor);
+						float z0 = LTMAX(m_pViewDef->m_NearZ, verts[0].m_Vec.z + zOffsetFloat);
+						float z1 = LTMAX(m_pViewDef->m_NearZ, verts[1].m_Vec.z + zOffsetFloat);
+						SetupVertPerspective(&verts[0], verts[0].m_Vec.x + xOffsetFloat, verts[0].m_Vec.y + yOffsetFloat, z0, lineColor);
+						SetupVertPerspective(&verts[1], verts[1].m_Vec.x + xOffsetFloat, verts[1].m_Vec.y + yOffsetFloat, z1, lineColor);
 					}
 					else
 					{

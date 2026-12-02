@@ -117,6 +117,7 @@
 
 		// Device caps.
 		D3DDEVICEDESC			m_Caps;
+		D3DDEVICEDESC			m_ActiveCaps;
 
 		// All the texture formats supported by this card.
 		DLink					m_TextureFormats;

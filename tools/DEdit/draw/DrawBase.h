@@ -48,6 +48,7 @@
 
 
 	extern float g_A;
+	extern float g_B;
 
 
 	class DrawBase : public DrawMgr
@@ -246,7 +247,10 @@
 	inline void SetupVertZPerspective(T &vert, float z)
 	{
 		vert.rhw = 1.0f / z;
-		vert.m_Vec.z = g_A - g_A * vert.rhw;
+		float sz = g_A - g_B * vert.rhw;
+		if(sz < 0.0f) sz = 0.0f;
+		else if(sz > 1.0f) sz = 1.0f;
+		vert.m_Vec.z = sz;
 	}
 
 	// Sets up a vertex z in a parallel viewport

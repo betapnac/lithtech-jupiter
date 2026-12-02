@@ -119,6 +119,7 @@
 			CReal		GetHorzFOV() const			{ return m_fHorzFOV; }
 			CReal		GetVertFOV() const			{ return m_fVertFOV; }
 			bool		IsUseAspect() const			{ return m_bUseAspectRatio; }
+			CReal		GetCosCornerAngle() const	{ return m_fCosCornerAngle; }
 
 			void		UpdateSize();
 
@@ -146,6 +147,9 @@
 			//not have the aspect ration premultiplied into it to allow for square
 			//views
 			CReal		m_fAspectProjScale;
+
+			//cosine of the angle to the frustum corner ray (for safe NearZ bounds)
+			CReal		m_fCosCornerAngle;
 
 	};
 

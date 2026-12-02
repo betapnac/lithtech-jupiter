@@ -30,7 +30,7 @@ extern TCHAR szRegKeyVer[];
 //default values
 #define DEFAULT_VERTEX_SIZE				2
 #define DEFAULT_HANDLE_SIZE				4
-#define DEFAULT_PERSPECTIVE_FAR_Z		20000
+#define DEFAULT_PERSPECTIVE_FAR_Z		200000
 
 /************************************************************************/
 // Load an item
@@ -199,6 +199,15 @@ BOOL COptionsDisplay::Load()
 
 	//load the Far Z clipping plane
 	SetPerspectiveFarZ(GetDWordValue("PerspectiveFarZ", DEFAULT_PERSPECTIVE_FAR_Z));
+	if(!GetBoolValue("FarZDefaultUpgradedV2", FALSE))
+	{
+		if(GetPerspectiveFarZ() <= 20000)
+		{
+			SetPerspectiveFarZ(DEFAULT_PERSPECTIVE_FAR_Z);
+			SetDWordValue("PerspectiveFarZ", DEFAULT_PERSPECTIVE_FAR_Z);
+		}
+		SetBoolValue("FarZDefaultUpgradedV2", TRUE);
+	}
 
 	//load if the object boxes should be oriented
 	SetOrientObjectBoxes(GetBoolValue("OrientObjectBoxes", TRUE));

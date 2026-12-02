@@ -89,23 +89,42 @@ static RenderModeInfo g_RenderModeInfos[] =
 // Enumeration functions..
 // ------------------------------------------------------------------------ //
 
-// Used to enumerate the z-buffer formats.  Stores the best format in g_ZFormat.
+struct ZFormatCandidate
+{
+	DDPIXELFORMAT	m_PF;
+	DWORD			m_ZBits;
+	DWORD			m_StencilBits;
+};
+
+struct ZFormatList
+{
+	enum { MAX_Z_FORMATS = 32 };
+	ZFormatCandidate	m_Items[MAX_Z_FORMATS];
+	int					m_Count;
+};
+
+// Enumerate all Z-buffer formats so D3DRender::Init can pick the highest bit depth.
 HRESULT WINAPI D3DRender_EnumZFormats(LPDDPIXELFORMAT pFormat, LPVOID pContext)
 {
-	D3DRender *pRender;
-
-	pRender = (D3DRender*)pContext;
-	if(!pRender)
+	ZFormatList *pList = (ZFormatList*)pContext;
+	if(!pList || !pFormat || pList->m_Count >= ZFormatList::MAX_Z_FORMATS)
 		return D3DENUMRET_OK;
 
-	if(!pRender->m_bGotZFormat)
-	{
-		pRender->m_bGotZFormat = TRUE;
-		memcpy(&pRender->m_ZFormat, pFormat, sizeof(pRender->m_ZFormat));
-	}
+	if(!(pFormat->dwFlags & DDPF_ZBUFFER))
+		return D3DENUMRET_OK;
+
+	DWORD stencilBits = (pFormat->dwFlags & DDPF_STENCILBUFFER) ? pFormat->dwStencilBitDepth : 0;
+	DWORD zBits = (pFormat->dwZBufferBitDepth > stencilBits) ? (pFormat->dwZBufferBitDepth - stencilBits) : 0;
+	if(zBits == 0)
+		return D3DENUMRET_OK;
+
+	ZFormatCandidate &cand = pList->m_Items[pList->m_Count++];
+	memcpy(&cand.m_PF, pFormat, sizeof(cand.m_PF));
+	cand.m_ZBits = zBits;
+	cand.m_StencilBits = stencilBits;
 
 	return D3DENUMRET_OK;
-}			   
+}
 
 static BOOL PASCAL __stdcall d3d_EnumDDrawObjects(GUID* pGuid, char* sDriverDescription, char* sDriverName, void* pContext)
 {
@@ -169,6 +188,8 @@ static BOOL PASCAL __stdcall d3d_EnumDDrawObjects(GUID* pGuid, char* sDriverDesc
 
 D3DRender::D3DRender(CRegionView *pView) : DrawBase(pView)
 {
+	m_bGotZFormat = FALSE;
+	memset(&m_ZFormat, 0, sizeof(m_ZFormat));
 	m_bPerspectiveProjection = FALSE;
 	m_pDibMgr = NULL;
 	dl_TieOff(&m_Link);
@@ -186,6 +207,8 @@ D3DRender::D3DRender(CRegionView *pView) : DrawBase(pView)
 	m_pTextureFormat = NULL;
 	dl_TieOff(&m_Textures);
 	m_BindingNumber = 0;
+	memset(&m_Caps, 0, sizeof(m_Caps));
+	memset(&m_ActiveCaps, 0, sizeof(m_ActiveCaps));
 }
 
 
@@ -216,6 +239,9 @@ BOOL D3DRender::Init(int deviceNum, int renderMode, CRect *pRect)
 	LPDIRECTDRAW pDDrawBase;
 	CLSID id;
 
+
+	if(!pRect || pRect->Width() <= 0 || pRect->Height() <= 0)
+		return FALSE;
 
 	id = *g_RenderModeInfos[renderMode].m_clsid;
 
@@ -332,36 +358,73 @@ BOOL D3DRender::Init(int deviceNum, int renderMode, CRect *pRect)
 	// Set the clipper for the rendering surface
 	m_pPrimarySurface->SetClipper(m_pClipper);	
 
-	// Then, create ZBuffer surface
+	// Then, create ZBuffer surface (prefer highest Z bit depth, with fallback)
 	m_bGotZFormat = FALSE;
-	hResult = m_pDirect3d->EnumZBufferFormats(id, D3DRender_EnumZFormats, this);
-	if(!m_bGotZFormat)
+	ZFormatList zList;
+	zList.m_Count = 0;
+	hResult = m_pDirect3d->EnumZBufferFormats(id, D3DRender_EnumZFormats, &zList);
+	if(zList.m_Count == 0)
 	{
 		AddDebugMessage("Unable to find a Z format in EnumZBufferFormats.");
 		Term();
 		return FALSE;
 	}
 
-	memset(&ddsd, 0, sizeof(ddsd));
-	ddsd.dwSize = sizeof(ddsd);
-	ddsd.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_CAPS | DDSD_PIXELFORMAT;
-	ddsd.dwWidth = pRect->Width();
-	ddsd.dwHeight = pRect->Height();
-	ddsd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER | memoryTypeFlag;
-	memcpy(&ddsd.ddpfPixelFormat, &m_ZFormat, sizeof(ddsd.ddpfPixelFormat));
-
-	hResult = m_pDirectDraw->CreateSurface(&ddsd, &m_pZSurface, NULL);
-	if(hResult != DD_OK)
+	// Sort Z-buffer candidates: highest Z-only precision first, fewer stencil bits on tie
+	for(int i = 0; i < zList.m_Count - 1; ++i)
 	{
-		AddDebugMessage("Failed to make z-buffer.");
-		Term();
-		return FALSE;
+		for(int j = i + 1; j < zList.m_Count; ++j)
+		{
+			bool bBetter = (zList.m_Items[j].m_ZBits > zList.m_Items[i].m_ZBits) ||
+						   (zList.m_Items[j].m_ZBits == zList.m_Items[i].m_ZBits &&
+							zList.m_Items[j].m_StencilBits < zList.m_Items[i].m_StencilBits);
+			if(bBetter)
+			{
+				ZFormatCandidate tmp = zList.m_Items[i];
+				zList.m_Items[i] = zList.m_Items[j];
+				zList.m_Items[j] = tmp;
+			}
+		}
 	}
 
-	m_pSurface->AddAttachedSurface(m_pZSurface);
+	BOOL bCreatedDevice = FALSE;
+	for(int i = 0; i < zList.m_Count; ++i)
+	{
+		memset(&ddsd, 0, sizeof(ddsd));
+		ddsd.dwSize = sizeof(ddsd);
+		ddsd.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_CAPS | DDSD_PIXELFORMAT;
+		ddsd.dwWidth = pRect->Width();
+		ddsd.dwHeight = pRect->Height();
+		ddsd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER | memoryTypeFlag;
+		memcpy(&ddsd.ddpfPixelFormat, &zList.m_Items[i].m_PF, sizeof(ddsd.ddpfPixelFormat));
 
-	hResult = m_pDirect3d->CreateDevice(id, m_pSurface, &m_pDevice, NULL);
-	if(hResult != D3D_OK)
+		hResult = m_pDirectDraw->CreateSurface(&ddsd, &m_pZSurface, NULL);
+		if(hResult != DD_OK || !m_pZSurface)
+			continue;
+
+		hResult = m_pSurface->AddAttachedSurface(m_pZSurface);
+		if(hResult != DD_OK)
+		{
+			m_pZSurface->Release();
+			m_pZSurface = NULL;
+			continue;
+		}
+
+		hResult = m_pDirect3d->CreateDevice(id, m_pSurface, &m_pDevice, NULL);
+		if(hResult == D3D_OK && m_pDevice)
+		{
+			memcpy(&m_ZFormat, &zList.m_Items[i].m_PF, sizeof(m_ZFormat));
+			m_bGotZFormat = TRUE;
+			bCreatedDevice = TRUE;
+			break;
+		}
+
+		m_pSurface->DeleteAttachedSurface(0, m_pZSurface);
+		m_pZSurface->Release();
+		m_pZSurface = NULL;
+	}
+
+	if(!bCreatedDevice)
 	{
 		AddDebugMessage("Unable to create '%s' device", g_RenderModeInfos[renderMode].m_ModeName);
 		Term();
@@ -373,6 +436,7 @@ BOOL D3DRender::Init(int deviceNum, int renderMode, CRect *pRect)
 	memset(&helCaps, 0, sizeof(helCaps));
 	helCaps.dwSize = sizeof(helCaps);
 	m_pDevice->GetCaps(&m_Caps, &helCaps);
+	m_ActiveCaps = (renderMode == RM_HARDWARE && m_Caps.dwMaxTextureWidth > 0) ? m_Caps : helCaps;
 
 
 	// Create a viewport.
@@ -574,7 +638,7 @@ void D3DRender::Term()
 
 void D3DRender::DrawFlatPoly2(TLVertex *pPoints, DWORD nPoints, CVector *pNormal, COLORREF color)
 {
-	static TLVertex points[128];
+	static TLVertex points[512];
 	TLVertex *pCur, *pOutputVerts;	
 	DWORD i;
 	WORD pointStart, pointEnd, nOutputVerts;
@@ -583,6 +647,8 @@ void D3DRender::DrawFlatPoly2(TLVertex *pPoints, DWORD nPoints, CVector *pNormal
 
 	ASSERT(nPoints > 0);
 	ASSERT(nPoints < 128);
+	if(nPoints < 3 || nPoints > 256)
+		return;
 
 	m_pDevice->SetTexture(0, 0);
 
@@ -644,8 +710,10 @@ void D3DRender::DrawTexturedPoly(	TLVertex* pVerts, uint32 nNumVerts,
 									DFileIdent_t *pDetailFile, DWORD nFlatShade, uint32 nClipMask)
 {
 	ASSERT(nNumVerts >= 3);
+	if(nNumVerts < 3 || nNumVerts > 256)
+		return;
 
-	static LMVertex verts[256];
+	static LMVertex verts[512];
 	LMVertex *pCur, *pOutputVerts;	
 	WORD pointStart, pointEnd, nOutputVerts;
 	HRESULT hResult;
@@ -929,6 +997,7 @@ void D3DRender::DrawModel(CBaseEditObj* pObject, uint32 nMode, CMeshShapeList* p
 		LTVector vTransNormal;
 		float fDotVal;
 
+		bool bHasClippedVert = false;
 		for(uint32 nCurrVert = 0; nCurrVert < nNumVerts; nCurrVert++)
 		{
 			//transform the point and its normal
@@ -950,15 +1019,52 @@ void D3DRender::DrawModel(CBaseEditObj* pObject, uint32 nMode, CMeshShapeList* p
 				pVertList[nCurrVert].color = 0xFFFFFFFF;
 			}
 
-			//handle projection of the point
-			m_pViewDef->ProjectPt(pVertList[nCurrVert].m_Vec, pVertList[nCurrVert].m_Vec);
-			SetupVertZPerspective(pVertList[nCurrVert], pVertList[nCurrVert].m_Vec.z);
+			if(pVertList[nCurrVert].m_Vec.z <= 0.1f)
+			{
+				bHasClippedVert = true;
+				pVertList[nCurrVert].m_Vec.z = -1.0f;
+			}
+			else
+			{
+				//handle projection of the point
+				m_pViewDef->ProjectPt(pVertList[nCurrVert].m_Vec, pVertList[nCurrVert].m_Vec);
+				SetupVertZPerspective(pVertList[nCurrVert], pVertList[nCurrVert].m_Vec.z);
+			}
 		}
 
-		HRESULT hr = m_pDevice->DrawIndexedPrimitive(	D3DPT_TRIANGLELIST, TLVERTEX_FORMAT, 
+		HRESULT hr = D3D_OK;
+		if(!bHasClippedVert)
+		{
+			hr = m_pDevice->DrawIndexedPrimitive(	D3DPT_TRIANGLELIST, TLVERTEX_FORMAT, 
+													pVertList, nNumVerts, 
+													pTriList, pShape->GetNumTriangles() * 3,
+													0);
+		}
+		else
+		{
+			static CMoArray<uint16> filteredTris;
+			uint32 nTriIndices = pShape->GetNumTriangles() * 3;
+			filteredTris.SetSize(0);
+			for(uint32 nIdx = 0; nIdx + 2 < nTriIndices; nIdx += 3)
+			{
+				uint16 i0 = pTriList[nIdx];
+				uint16 i1 = pTriList[nIdx + 1];
+				uint16 i2 = pTriList[nIdx + 2];
+				if(pVertList[i0].m_Vec.z > 0.0f && pVertList[i1].m_Vec.z > 0.0f && pVertList[i2].m_Vec.z > 0.0f)
+				{
+					filteredTris.Append(i0);
+					filteredTris.Append(i1);
+					filteredTris.Append(i2);
+				}
+			}
+			if(filteredTris.GetSize() >= 3)
+			{
+				hr = m_pDevice->DrawIndexedPrimitive(	D3DPT_TRIANGLELIST, TLVERTEX_FORMAT, 
 														pVertList, nNumVerts, 
-														pTriList, pShape->GetNumTriangles() * 3,
+														filteredTris.GetArray(), filteredTris.GetSize(),
 														0);
+			}
+		}
 
 		if(FAILED(hr))
 		{
@@ -1003,6 +1109,7 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 	float z				= 1.0f;
 	float oneOverZ		= 1.0f / z;
 	float vertSize		= (float)nSize;
+	float fSZ			= 0.0f;
 	bool bDrawOutline	= true;
 
 	m_pDevice->SetTexture(0, 0);
@@ -1018,9 +1125,10 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 		vertSize *= nSize;
 
 		bDrawOutline = vertSize > VERT_SIZE_BORDER_CUTOFF;
+		fSZ = g_A - g_B * oneOverZ;
+		if(fSZ < 0.0f) fSZ = 0.0f;
+		else if(fSZ > 1.0f) fSZ = 1.0f;
 	}
-
-	float fSZ = g_A - g_A * oneOverZ;
 
 	pVert = &verts[0];
 	pVert->sx = pos.x - vertSize;
@@ -1028,7 +1136,7 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 	pVert->rhw = oneOverZ;
 	pVert->sz = fSZ;
 	pVert->color = fillColor;
-	if(pVert->sx < 0.0f || pVert->sy > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
+	if(pVert->sx < 0.0f || pVert->sx > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
 		return;
 
 	++pVert;
@@ -1037,7 +1145,7 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 	pVert->rhw = oneOverZ;
 	pVert->sz = fSZ;
 	pVert->color = fillColor;
-	if(pVert->sx < 0.0f || pVert->sy > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
+	if(pVert->sx < 0.0f || pVert->sx > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
 		return;
 
 	++pVert;
@@ -1046,7 +1154,7 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 	pVert->rhw = oneOverZ;
 	pVert->sz = fSZ;
 	pVert->color = fillColor;
-	if(pVert->sx < 0.0f || pVert->sy > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
+	if(pVert->sx < 0.0f || pVert->sx > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
 		return;
 
 	++pVert;
@@ -1055,7 +1163,7 @@ void D3DRender::DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int n
 	pVert->rhw = oneOverZ;
 	pVert->sz = fSZ;
 	pVert->color = fillColor;
-	if(pVert->sx < 0.0f || pVert->sy > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
+	if(pVert->sx < 0.0f || pVert->sx > g_xMax || pVert->sy < 0.0f || pVert->sy > g_yMax)
 		return;
 
 	if (!m_pDisplayOptions->IsZBufferLines())
@@ -1118,11 +1226,36 @@ void D3DRender::InitVars()
 	g_TextureMipScale = 1.0f;
 
 	m_pDevice->SetTexture(0, 0);
-	m_pDevice->SetRenderState(D3DRENDERSTATE_TEXTUREMIN, g_bBilinear ? D3DFILTER_LINEAR : D3DFILTER_NEAREST);
-	m_pDevice->SetRenderState(D3DRENDERSTATE_TEXTUREMAG, g_bBilinear ? D3DFILTER_LINEAR : D3DFILTER_NEAREST);
+	if(g_bBilinear)
+	{
+		bool bUseAniso = ((m_ActiveCaps.dpcTriCaps.dwTextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) != 0) &&
+						 (m_ActiveCaps.dwMaxAnisotropy > 1);
+		DWORD minFilter = bUseAniso ? D3DTFN_ANISOTROPIC : D3DTFN_LINEAR;
+		DWORD mipFilter = (m_ActiveCaps.dpcTriCaps.dwTextureFilterCaps & D3DPTFILTERCAPS_MIPFLINEAR)
+							? D3DTFP_LINEAR
+							: ((m_ActiveCaps.dpcTriCaps.dwTextureFilterCaps & D3DPTFILTERCAPS_MIPFPOINT) ? D3DTFP_POINT : D3DTFP_NONE);
+		DWORD maxAniso = bUseAniso ? LTMIN((DWORD)8, m_ActiveCaps.dwMaxAnisotropy) : (DWORD)1;
 
-	m_pDevice->SetTextureStageState(1, D3DTSS_MINFILTER, g_bBilinear ? D3DFILTER_LINEAR : D3DFILTER_NEAREST);
-	m_pDevice->SetTextureStageState(1, D3DTSS_MAGFILTER, g_bBilinear ? D3DFILTER_LINEAR : D3DFILTER_NEAREST);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MINFILTER, minFilter);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MIPFILTER, mipFilter);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MAXANISOTROPY, maxAniso);
+
+		m_pDevice->SetTextureStageState(1, D3DTSS_MINFILTER, minFilter);
+		m_pDevice->SetTextureStageState(1, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+		m_pDevice->SetTextureStageState(1, D3DTSS_MIPFILTER, mipFilter);
+		m_pDevice->SetTextureStageState(1, D3DTSS_MAXANISOTROPY, maxAniso);
+	}
+	else
+	{
+		m_pDevice->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_POINT);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_POINT);
+		m_pDevice->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTFP_NONE);
+
+		m_pDevice->SetTextureStageState(1, D3DTSS_MINFILTER, D3DTFN_POINT);
+		m_pDevice->SetTextureStageState(1, D3DTSS_MAGFILTER, D3DTFG_POINT);
+		m_pDevice->SetTextureStageState(1, D3DTSS_MIPFILTER, D3DTFP_NONE);
+	}
 }
 
 
@@ -1192,6 +1325,13 @@ void D3DRender::Draw()
 	{
 		return;
 	}
+
+	if(m_pPrimarySurface->IsLost() == DDERR_SURFACELOST)
+		m_pPrimarySurface->Restore();
+	if(m_pSurface->IsLost() == DDERR_SURFACELOST)
+		m_pSurface->Restore();
+	if(m_pZSurface && m_pZSurface->IsLost() == DDERR_SURFACELOST)
+		m_pZSurface->Restore();
 
 
 	if(!DrawBase::InitFrame())

@@ -13,6 +13,7 @@
 #include "edithelpers.h"
 #include "colorpicker.h"
 #include "regiondoc.h"
+#include "regionview.h"
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -302,7 +303,28 @@ void CPropPageDisplay::UpdateDisplayOptions()
 	pDisplayOptions->SetShowSurfaceColor(m_bShowSurfaceColor);
 	pDisplayOptions->SetVertexSize(m_nVertexSize);
 	pDisplayOptions->SetHandleSize(m_nHandleSize);
+
+	int nOldFarZ = pDisplayOptions->GetPerspectiveFarZ();
 	pDisplayOptions->SetPerspectiveFarZ(m_nPerspectiveFarZ);
+	if(pDisplayOptions->GetPerspectiveFarZ() != nOldFarZ && GetApp()->m_pWorldTemplate)
+	{
+		float fNewFarZ = (float)pDisplayOptions->GetPerspectiveFarZ();
+		POSITION docPos = GetApp()->m_pWorldTemplate->GetFirstDocPosition();
+		while(docPos)
+		{
+			CRegionDoc *pDoc = (CRegionDoc*)GetApp()->m_pWorldTemplate->GetNextDoc(docPos);
+			POSITION viewPos = pDoc->GetFirstViewPosition();
+			while(viewPos)
+			{
+				CView *pView = pDoc->GetNextView(viewPos);
+				if(pView && pView->IsKindOf(RUNTIME_CLASS(CRegionView)))
+				{
+					((CRegionView*)pView)->m_PerspectiveView.m_FarZ = fNewFarZ;
+				}
+			}
+		}
+	}
+
 	pDisplayOptions->SetOrientObjectBoxes(m_bOrientObjectBoxes);
 	pDisplayOptions->SetTintSelected(m_bTintSelected);
 	pDisplayOptions->SetTintFrozen(m_bTintFrozen);

@@ -58,6 +58,7 @@
 
 			// Init everything before drawing a frame.
 			void			InitFrame();
+			void			UpdateAdaptiveNearZ();
 
 		
 		public:

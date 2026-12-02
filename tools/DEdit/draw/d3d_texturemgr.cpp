@@ -95,6 +95,23 @@ static inline void d3d_SetupTextureSlot(D3DRender *pRender, Direct3dTexture *pTe
 }
 
 
+static inline bool d3d_IsPowerOfTwo(DWORD val)
+{
+	return (val != 0) && ((val & (val - 1)) == 0);
+}
+
+static DWORD d3d_CountMipLevels(DWORD width, DWORD height)
+{
+	DWORD mipCount = 1;
+	while(width > 1 || height > 1)
+	{
+		if(width > 1) width >>= 1;
+		if(height > 1) height >>= 1;
+		++mipCount;
+	}
+	return mipCount;
+}
+
 LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface2(
 	D3DRender *pRender, 
 	DWORD width, 
@@ -105,6 +122,29 @@ LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface2(
 	DDSURFACEDESC2 desc;
 	LPDIRECTDRAWSURFACE4 pSurface;
 	HRESULT hResult;
+
+	const DWORD mipFilterCaps = pRender->m_ActiveCaps.dpcTriCaps.dwTextureFilterCaps;
+	const bool bCanMipmap =
+		((mipFilterCaps & (D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR)) != 0) &&
+		(width >= 2 && height >= 2) &&
+		d3d_IsPowerOfTwo(width) && d3d_IsPowerOfTwo(height);
+
+	if(bCanMipmap)
+	{
+		memset(&desc, 0, sizeof(desc));
+		desc.dwSize = sizeof(desc);
+		desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
+		desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
+		desc.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+		desc.dwWidth = width;
+		desc.dwHeight = height;
+		desc.dwMipMapCount = d3d_CountMipLevels(width, height);
+		memcpy(&desc.ddpfPixelFormat, &pFormat->m_PF, sizeof(desc.ddpfPixelFormat));
+
+		hResult = pRender->m_pDirectDraw->CreateSurface(&desc, &pSurface, NULL);
+		if(hResult == DD_OK && pSurface)
+			return pSurface;
+	}
 
 	memset(&desc, 0, sizeof(desc));
 	desc.dwSize = sizeof(desc);
@@ -140,78 +180,141 @@ static BOOL d3d_FreeSomeSpace(D3DRender *pRender)
 }
 
 
+static BOOL d3d_WriteRGB888ToSurface(
+	LPDIRECTDRAWSURFACE4 pSurface,
+	TextureFormat *pTexFormat,
+	const uint8 *pSrcRGB,
+	DWORD width,
+	DWORD height)
+{
+	DDSURFACEDESC2 desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.dwSize = sizeof(desc);
+
+	if(pSurface->Lock(NULL, &desc, DDLOCK_WAIT, NULL) != DD_OK)
+		return FALSE;
+
+	const WORD rRightShift = (WORD)pTexFormat->m_RRightShift;
+	const WORD rLeftShift  = (WORD)pTexFormat->m_RLeftShift;
+	const WORD gRightShift = (WORD)pTexFormat->m_GRightShift;
+	const WORD gLeftShift  = (WORD)pTexFormat->m_GLeftShift;
+	const WORD bRightShift = (WORD)pTexFormat->m_BRightShift;
+	const WORD bLeftShift  = (WORD)pTexFormat->m_BLeftShift;
+
+	WORD *pCurOutLine = (WORD*)desc.lpSurface;
+	const DWORD outPixelPitch = desc.lPitch >> 1;
+	const DWORD writeW = LTMIN(width, desc.dwWidth);
+	const DWORD writeH = LTMIN(height, desc.dwHeight);
+
+	for(DWORD y = 0; y < writeH; ++y)
+	{
+		WORD *pOut = pCurOutLine;
+		const uint8 *pIn = pSrcRGB + (y * width * 3);
+		for(DWORD x = 0; x < writeW; ++x)
+		{
+			const WORD rPart = pIn[0];
+			const WORD gPart = pIn[1];
+			const WORD bPart = pIn[2];
+			*pOut++ = ((rPart >> rRightShift) << rLeftShift) |
+					  ((gPart >> gRightShift) << gLeftShift) |
+					  ((bPart >> bRightShift) << bLeftShift);
+			pIn += 3;
+		}
+		pCurOutLine += outPixelPitch;
+	}
+
+	pSurface->Unlock(NULL);
+	return TRUE;
+}
+
 static inline BOOL d3d_PutTextureIntoSurface(D3DRender *pRender, 
 	CTexture *pSystemTexture, LPDIRECTDRAWSURFACE4 pSurface, IDirect3DTexture2 *pTexture)
 {
-	WORD *pCurOutPos, *pCurOutLine, *pEndOutLine, *pEndOutPos;
-	WORD *pCurInPos, *pCurInLine;
-	DDSURFACEDESC2 desc;
-	DWORD outPixelPitch;
-	WORD rPart, gPart, bPart;
-	WORD rRightShift, rLeftShift;
-	WORD gRightShift, gLeftShift;
-	WORD bRightShift, bLeftShift;
-	CDib *pDib;
-	HRESULT hResult;
-	RECT rect;
-	D3DTEXTUREHANDLE retHandle;
+	CDib *pDib = pSystemTexture->m_pDib;
+	const DWORD baseW = (DWORD)pDib->GetWidth();
+	const DWORD baseH = (DWORD)pDib->GetHeight();
+	if(baseW == 0 || baseH == 0)
+		return FALSE;
 
+	CMoArray<uint8> curRGB;
+	CMoArray<uint8> nextRGB;
+	if(!curRGB.SetSize(baseW * baseH * 3))
+		return FALSE;
 
-	pDib = pSystemTexture->m_pDib;
-
-	// Convert from 5-5-5 to the destination format.
-	desc.dwSize = sizeof(desc);
-
-	hResult = pSurface->Lock(NULL, &desc, DDLOCK_WAIT, NULL);
-	if(hResult == DD_OK)
+	// Unpack 5-5-5 CDib into RGB888 so mip levels can be box-filtered cleanly
+	uint8 *pDstRGB = curRGB.GetArray();
+	WORD *pCurInLine = pDib->GetBuf16();
+	for(DWORD y = 0; y < baseH; ++y)
 	{
-		// Get the shift info on the stack.
-		rRightShift = pRender->m_pTextureFormat->m_RRightShift;
-		rLeftShift = pRender->m_pTextureFormat->m_RLeftShift;
-		
-		gRightShift = pRender->m_pTextureFormat->m_GRightShift;
-		gLeftShift = pRender->m_pTextureFormat->m_GLeftShift;
-		
-		bRightShift = pRender->m_pTextureFormat->m_BRightShift;
-		bLeftShift = pRender->m_pTextureFormat->m_BLeftShift;
-
-		pCurOutLine = (WORD*)desc.lpSurface;
-		outPixelPitch = desc.lPitch >> 1;
-		pEndOutLine = pCurOutLine + (pDib->GetHeight() * outPixelPitch);
-
+		WORD *pCurInPos = pCurInLine;
+		for(DWORD x = 0; x < baseW; ++x)
 		{
-			pCurInLine = pDib->GetBuf16();
-			while(pCurOutLine < pEndOutLine)
+			const WORD px = *pCurInPos++;
+			*pDstRGB++ = (uint8)((px >> 7) & 0xF8);
+			*pDstRGB++ = (uint8)((px >> 2) & 0xF8);
+			*pDstRGB++ = (uint8)((px << 3) & 0xF8);
+		}
+		pCurInLine += pDib->GetPitch();
+	}
+
+	if(!d3d_WriteRGB888ToSurface(pSurface, pRender->m_pTextureFormat, curRGB.GetArray(), baseW, baseH))
+		return FALSE;
+
+	// Populate any attached mipmap chain levels down to 1x1
+	LPDIRECTDRAWSURFACE4 pCurSurf = pSurface;
+	DWORD curW = baseW;
+	DWORD curH = baseH;
+	while(curW > 1 || curH > 1)
+	{
+		DDSCAPS2 mipCaps;
+		memset(&mipCaps, 0, sizeof(mipCaps));
+		mipCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP;
+
+		LPDIRECTDRAWSURFACE4 pNextSurf = NULL;
+		if(pCurSurf->GetAttachedSurface(&mipCaps, &pNextSurf) != DD_OK || !pNextSurf)
+			break;
+
+		const DWORD nextW = (curW > 1) ? (curW >> 1) : 1;
+		const DWORD nextH = (curH > 1) ? (curH >> 1) : 1;
+		if(!nextRGB.SetSize(nextW * nextH * 3))
+		{
+			pNextSurf->Release();
+			break;
+		}
+
+		const uint8 *pSrc = curRGB.GetArray();
+		uint8 *pDst = nextRGB.GetArray();
+		for(DWORD y = 0; y < nextH; ++y)
+		{
+			const DWORD y0 = (curH > 1) ? (y * 2) : 0;
+			const DWORD y1 = (curH > 1) ? (y0 + 1) : y0;
+			for(DWORD x = 0; x < nextW; ++x)
 			{
-				pCurOutPos = pCurOutLine;
-				pCurInPos = pCurInLine;
-				pEndOutPos = pCurOutPos + desc.dwWidth;
+				const DWORD x0 = (curW > 1) ? (x * 2) : 0;
+				const DWORD x1 = (curW > 1) ? (x0 + 1) : x0;
+				const uint8 *p00 = pSrc + (y0 * curW + x0) * 3;
+				const uint8 *p10 = pSrc + (y0 * curW + x1) * 3;
+				const uint8 *p01 = pSrc + (y1 * curW + x0) * 3;
+				const uint8 *p11 = pSrc + (y1 * curW + x1) * 3;
 
-				while(pCurOutPos < pEndOutPos)
-				{
-					rPart = (*pCurInPos >> 7) & 0xF8;
-					gPart = (*pCurInPos >> 2) & 0xF8;
-					bPart = (*pCurInPos << 3) & 0xF8;
-					
-					*pCurOutPos = ((rPart >> rRightShift) << rLeftShift) |
-						((gPart >> gRightShift) << gLeftShift) |
-						((bPart >> bRightShift) << bLeftShift);
-
-					++pCurOutPos;
-					++pCurInPos;
-				}
-
-				pCurOutLine += outPixelPitch;
-				pCurInLine += pDib->GetPitch();
+				*pDst++ = (uint8)((p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2);
+				*pDst++ = (uint8)((p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2);
+				*pDst++ = (uint8)((p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2);
 			}
 		}
-		
-		pSurface->Unlock(NULL);
+
+		d3d_WriteRGB888ToSurface(pNextSurf, pRender->m_pTextureFormat, nextRGB.GetArray(), nextW, nextH);
+
+		if(pCurSurf != pSurface)
+			pCurSurf->Release();
+		pCurSurf = pNextSurf;
+		curW = nextW;
+		curH = nextH;
+		curRGB.CopyArray(nextRGB);
 	}
-	else
-	{	
-		return FALSE;
-	}
+
+	if(pCurSurf != pSurface)
+		pCurSurf->Release();
 
 	return TRUE;
 }
@@ -219,8 +322,8 @@ static inline BOOL d3d_PutTextureIntoSurface(D3DRender *pRender,
 
 static BOOL CheckTextureSize(D3DRender *pRender, DWORD width, DWORD height)
 {
-	return width <= pRender->m_Caps.dwMaxTextureWidth &&
-		height <= pRender->m_Caps.dwMaxTextureHeight;
+	return width <= pRender->m_ActiveCaps.dwMaxTextureWidth &&
+		height <= pRender->m_ActiveCaps.dwMaxTextureHeight;
 }
 
 
@@ -286,7 +389,7 @@ static Direct3dTexture* d3d_SetupNewTexture(D3DRender *pRender, CTexture *pInTex
 
 	
 	// Try to create a surface.
-	if(pRender->m_Caps.dwDevCaps & D3DDEVCAPS_TEXTURESYSTEMMEMORY)
+	if(pRender->m_ActiveCaps.dwDevCaps & D3DDEVCAPS_TEXTURESYSTEMMEMORY)
 		extraCaps = DDSCAPS_SYSTEMMEMORY;
 	else
 		extraCaps = DDSCAPS_VIDEOMEMORY;

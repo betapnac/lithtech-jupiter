@@ -22,9 +22,12 @@ BOOL CRVTrackerFarDist::OnUpdate(const CUIEvent &cEvent)
 	if (m_cCurPt == m_cLastPt)
 		return TRUE;
 
-	m_pView->FarZ() -= (m_cCurPt.y - m_cLastPt.y);
+	float fStep = LTMAX(1.0f, m_pView->FarZ() * 0.005f);
+	m_pView->FarZ() -= (float)(m_cCurPt.y - m_cLastPt.y) * fStep;
 	if( m_pView->FarZ() < (m_pView->NearZ() + 10.0f) )
 		m_pView->FarZ() = m_pView->NearZ() + 10.0f;
+	else if( m_pView->FarZ() > 10000000.0f )
+		m_pView->FarZ() = 10000000.0f;
 
 	m_pView->Invalidate(FALSE);
 
