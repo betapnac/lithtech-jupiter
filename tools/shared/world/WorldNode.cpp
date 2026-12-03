@@ -274,7 +274,7 @@ void CWorldNode::ShowModel(BOOL bShowModel, BOOL bIncludeChildren)
 // Hide the node
 void CWorldNode::HideNode(BOOL bHideChildren)
 {
-	m_Flags |= NODEFLAG_HIDDEN;
+	EnableFlag(NODEFLAG_HIDDEN);
 
 	// Hide the children
 	if (bHideChildren)
@@ -291,10 +291,7 @@ void CWorldNode::HideNode(BOOL bHideChildren)
 // Show the node
 void CWorldNode::ShowNode(BOOL bShowChildren)
 {
-	if (m_Flags & NODEFLAG_HIDDEN)
-	{
-		m_Flags &= ~NODEFLAG_HIDDEN;
-	}
+	ClearFlag(NODEFLAG_HIDDEN);
 
 	// Show the children
 	if (bShowChildren)

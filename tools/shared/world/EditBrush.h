@@ -117,6 +117,10 @@
 			bool					IsVisible()				{ return IsFlagSet(BRUSHFLAG_VISIBLE) != 0; }
 			void					SetVisible( BOOL bVis )	{ SetFlag(BRUSHFLAG_VISIBLE, bVis != 0); }
 
+			uint32					GetRenderRevision() const { return m_nRenderRevision; }
+			void					MarkRenderDirty();
+			virtual void			OnRenderFlagChanged()	{ MarkRenderDirty(); }
+
 		// Brush data.
 		public:
 
@@ -134,6 +138,9 @@
 			uint8					r, g, b;
 
 			CBoundingSphere			m_BoundingSphere;
+
+			// Monotonic revision counter for GPU render caches
+			uint32					m_nRenderRevision;
 		
 		protected:
 			//don't allow the copy constructor

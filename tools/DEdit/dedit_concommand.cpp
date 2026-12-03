@@ -161,6 +161,7 @@ static void dcon_ReplaceTextures(int argc, char *argv[])
 					// Replace it...
 					pPoly->GetTexture(nCurrTex).m_pTextureName = pRegion->m_pStringHolder->AddString(argv[1]);
 					pPoly->GetTexture(nCurrTex).UpdateTextureID();
+					if(pPoly->m_pBrush) pPoly->m_pBrush->MarkRenderDirty();
 
 					// Found a match..
 					bFoundMatch = true;

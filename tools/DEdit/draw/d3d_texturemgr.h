@@ -4,30 +4,24 @@
 // ---------------------------------------------------------------
 //
 
-// Defines the texture management routines for the d3d renderer.
+// Defines the texture management routines for the Direct3D 9 renderer.
 
 #ifndef __D3D_TEXTUREMGR_H__
 #define __D3D_TEXTUREMGR_H__
 
-	//forward declarations
 	class  D3DRender;
 	class  CEditPoly;
 	class  CPrePoly;
-
-	//---functions for hanlding texture usage in D3D---//
+	struct IDirect3DTexture9;
 
 	BOOL d3d_InitTextureStuff(D3DRender *pRender);
 	void d3d_TermTextureStuff(D3DRender *pRender);
-	
-	BOOL d3d_SetupPolyTexture(D3DRender *pRender, DFileIdent_t *pTextureFile, DFileIdent_t *pDetailFile);
+	void d3d_UnloadAllSharedTextures(DLink *pTexturesList);
 
+	BOOL d3d_SetupPolyTexture(D3DRender *pRender, DFileIdent_t *pTextureFile, DFileIdent_t *pDetailFile);
 	void d3d_UnsetDetailTexture(D3DRender* pRender);
 
-	//creates texture surfaces
-	LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface(D3DRender *pRender, DWORD width, DWORD height, DWORD extraCaps);
-	LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface2(D3DRender *pRender, DWORD width, DWORD height, DWORD extraCaps, TextureFormat *pFormat);
-
+	void d3d_ApplyTextureTransforms(D3DRender *pRender, BOOL bHasDetail);
+	void d3d_ResetTextureTransforms(D3DRender *pRender);
 
 #endif  // __D3D_TEXTUREMGR_H__
-
-

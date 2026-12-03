@@ -30,6 +30,18 @@
 	#define D3DRGB_GETG(color)	(((color) >> 8) & 0xFF)
 	#define D3DRGB_GETB(color)	(((color) >> 0) & 0xFF)
 
+	//Rendering flags, used to control how the scene is drawn
+	#define RENDERFLAG_BRUSHNOFILL			0x0001
+	#define RENDERFLAG_BRUSHNOWIREFRAME		0x0002
+	#define RENDERFLAG_BRUSHONLYSELECTED	0x0004
+	#define RENDERFLAG_BRUSHNOTSELECTED		0x0008
+	#define RENDERFLAG_OBJECTNOBASE			0x0010
+	#define RENDERFLAG_OBJECTNOEXTRA		0x0020
+	#define RENDERFLAG_NOBRUSH				0x0400
+	#define RENDERFLAG_NOPATCH				0x0800
+	#define RENDERFLAG_NOOBJECT				0x1000
+	#define RENDERFLAG_NOPREFABREF			0x2000
+
 	//used when rendering nodes so that information can be passed down heirarchicaly
 	struct CNodeStackInfo
 	{
@@ -95,6 +107,12 @@
 		// Enable/disable z-buffer (reads AND writes).
 		// Returns the previous z-enable state.
 		virtual BOOL	ZEnable(BOOL bEnable) {return FALSE;}
+
+		// GPU scene & batched world-space line hooks
+		virtual bool	HasGPUSceneRenderer() const { return false; }
+		virtual void	DrawWorldLine(const LTVector &p1, const LTVector &p2, DWORD color) {}
+		virtual void	FlushWorldLines() {}
+		virtual void	RenderGPUScene() {}
 			
 	// Functions implemented by DrawMgr.
 	public:

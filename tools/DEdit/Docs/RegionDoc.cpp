@@ -23,7 +23,6 @@
 #include "optionsmisc.h"
 #include "levelerrordlg.h"
 #include "optionsrun.h"
-#include "draw_d3d.h"
 #include "levelitemsdlg.h"
 #include "objectsearchdlg.h"
 
@@ -595,6 +594,8 @@ void CRegionDoc::Modify(CPreAction *pAction, bool bDeleteAction)
 
 void CRegionDoc::Modify(PreActionList *pActionList, bool bDeleteList)
 {
+	m_Region.MarkWorldDirty();
+
 	if(!pActionList || pActionList->GetSize() == 0)
 		return;
 
@@ -605,6 +606,7 @@ void CRegionDoc::Modify(PreActionList *pActionList, bool bDeleteList)
 	}
 
 	m_UndoMgr.PreActions(pActionList, bDeleteList);
+	m_Region.MarkWorldDirty();
 }
 
 
@@ -631,6 +633,8 @@ void CRegionDoc::SetupUndoForSelections(bool bOnlyOfType, int type)
 
 void CRegionDoc::RedrawAllViews( DWORD extraHint )
 {
+	m_Region.MarkWorldDirty();
+
 	if(extraHint)
 	{
 		UpdateAllViews( NULL, extraHint );
@@ -646,6 +650,14 @@ void CRegionDoc::RedrawAllViews( DWORD extraHint )
 //things which will not be reflected in wireframe modes
 void CRegionDoc::RedrawPerspectiveViews(DWORD extraHint)
 {
+	// Texture or shading edits often modify poly texture pointers/names directly
+	for(uint32 i = 0; i < m_Region.m_Selections.GetSize(); ++i)
+	{
+		if(m_Region.m_Selections[i] && m_Region.m_Selections[i]->GetType() == Node_Brush)
+			m_Region.m_Selections[i]->AsBrush()->MarkRenderDirty();
+	}
+	m_Region.MarkWorldDirty();
+
 	POSITION Pos = GetFirstViewPosition();
 
 	//run through all views of this document

@@ -119,6 +119,8 @@
 			CReal		GetHorzFOV() const			{ return m_fHorzFOV; }
 			CReal		GetVertFOV() const			{ return m_fVertFOV; }
 			bool		IsUseAspect() const			{ return m_bUseAspectRatio; }
+			CReal		GetProjScale() const		{ return m_fProjScale; }
+			CReal		GetAspectProjScale() const	{ return m_fAspectProjScale; }
 			CReal		GetCosCornerAngle() const	{ return m_fCosCornerAngle; }
 
 			void		UpdateSize();

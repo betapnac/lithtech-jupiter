@@ -273,16 +273,22 @@ BOOL CRegionView::GetImmediateVert( CVertRefArray &list )
 	{
 		if( IsParallelViewType() )
 		{
-			// Find any other points parallel to this one.
-			for( i=0; i < IVert().m_pBrush->m_Points; i++ )
+			CPoint immPt;
+			if( TransformAndProjectInFrustum(IVert()(), immPt) )
 			{
-				if( i != IVert().m_iVert )
+				// Find any other points parallel to this one.
+				for( i=0; i < IVert().m_pBrush->m_Points; i++ )
 				{
-					CEditVert	&testVert = IVert().m_pBrush->m_Points[i];
-					
-					if( (testVert.m_Projected.x == IVert()().m_Projected.x) && 
-						(testVert.m_Projected.y == IVert()().m_Projected.y) )
-						list.Append( CVertRef(IVert().m_pBrush, i) );
+					if( i != IVert().m_iVert )
+					{
+						CEditVert	&testVert = IVert().m_pBrush->m_Points[i];
+						CPoint		testPt;
+						if( TransformAndProjectInFrustum(testVert, testPt) &&
+							(testPt.x == immPt.x) && (testPt.y == immPt.y) )
+						{
+							list.Append( CVertRef(IVert().m_pBrush, i) );
+						}
+					}
 				}
 			}
 		}
@@ -381,18 +387,17 @@ void CRegionView::TagPointsInRect( CRect &rect )
 			// Get the brush pointer...
 			pBrush = pNode->AsBrush();
 
-			if( !pBrush->IsVisible() )
+			LTVector vCamCenter;
+			m_Transform.Apply4x4(pBrush->m_BoundingSphere.GetPos(), vCamCenter);
+			if( !SphereInsideFrustum(vCamCenter, pBrush->m_BoundingSphere.GetRadius()) )
 				continue;
 
 			for( k=0; k < pBrush->m_Points; k++ )
 			{
 				CEditVert	&vert = pBrush->m_Points[k];
 				
-				if( vert.IsInFrustum() )
+				if( TransformAndProjectInFrustum(vert, point) )
 				{
-					point.x = (int)vert.m_Projected.x;
-					point.y = (int)vert.m_Projected.y;
-
 					if( norm.PtInRect(point) )
 						ToggleVertexTag( CVertRef(pBrush, k) );
 				}
@@ -406,19 +411,20 @@ void CRegionView::TagPointsInRect( CRect &rect )
 			pBrush = m_pRegion->m_Brushes.GetNext(pos);
 
 			if(	pBrush->IsFlagSet(NODEFLAG_FROZEN) ||
-				pBrush->IsFlagSet(NODEFLAG_HIDDEN) ||
-				!pBrush->IsVisible())
+				pBrush->IsFlagSet(NODEFLAG_HIDDEN))
+				continue;
+
+			LTVector vCamCenter;
+			m_Transform.Apply4x4(pBrush->m_BoundingSphere.GetPos(), vCamCenter);
+			if( !SphereInsideFrustum(vCamCenter, pBrush->m_BoundingSphere.GetRadius()) )
 				continue;
 
 			for( k=0; k < pBrush->m_Points; k++ )
 			{
 				CEditVert	&vert = pBrush->m_Points[k];
 				
-				if( vert.IsInFrustum() )
+				if( TransformAndProjectInFrustum(vert, point) )
 				{
-					point.x = (int)vert.m_Projected.x;
-					point.y = (int)vert.m_Projected.y;
-
 					if( norm.PtInRect(point) )
 						ToggleVertexTag( CVertRef(pBrush, k) );
 				}
@@ -2098,6 +2104,7 @@ bool CRegionView::ExtrudePoly( CPolyRef poly, CVertRefArray &newVerts, bool bRem
 
 	pCap->UpdatePlane();
 	pBrush->m_Polies.Append( pCap );
+	pBrush->MarkRenderDirty();
 	
 	if( bRemoveOriginal && !bNewBrush)
 	{

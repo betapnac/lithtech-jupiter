@@ -13,12 +13,14 @@ CMeshShape::CMeshShape() :
 	m_pRenderVerts(NULL),
 	m_pTriangleList(NULL),
 	m_pszTextureFilename(NULL),
-	m_pTextureFile(NULL)
+	m_pTextureFile(NULL),
+	m_nRenderVersion(1)
 {
 }
 
 CMeshShape::~CMeshShape()
 {
+	d3d_ReleaseMeshShapeCache(this);
 	FreeTriList();
 	FreeVertexList();
 
@@ -116,6 +118,7 @@ bool CMeshShape::SetVertexPos(uint32 nVertex, const LTVector& vPos)
 	if(nVertex < GetNumVertices())
 	{
 		m_pOriginalPos[nVertex] = vPos;
+		++m_nRenderVersion;
 		return true;
 	}
 	return false;
@@ -127,6 +130,7 @@ bool CMeshShape::SetVertexNormal(uint32 nVertex, LTVector& vNormal)
 	if(nVertex < GetNumVertices())
 	{
 		m_pNormals[nVertex] = vNormal;
+		++m_nRenderVersion;
 		return true;
 	}
 	return false;
@@ -139,6 +143,7 @@ bool CMeshShape::SetVertexUV(uint32 nVertex, float fU, float fV)
 	{
 		m_pRenderVerts[nVertex].tu = fU;
 		m_pRenderVerts[nVertex].tv = fV;		
+		++m_nRenderVersion;
 		return true;
 	}
 	return false;
@@ -155,6 +160,7 @@ bool CMeshShape::SetTriangleIndices(uint32 nTri, uint16 nVert1, uint16 nVert2, u
 		(*pTriIndex++) = nVert2;
 		(*pTriIndex) = nVert3;
 
+		++m_nRenderVersion;
 		return true;
 	}
 	return false;
@@ -222,6 +228,7 @@ void CMeshShape::FreeTriList()
 	delete [] m_pTriangleList;
 	m_pTriangleList = NULL;
 	m_nNumTris		= 0;
+	++m_nRenderVersion;
 }
 
 void CMeshShape::FreeVertexList()
@@ -236,6 +243,7 @@ void CMeshShape::FreeVertexList()
 	m_pNormals = NULL;
 
 	m_nNumVerts = 0;
+	++m_nRenderVersion;
 }
 
 

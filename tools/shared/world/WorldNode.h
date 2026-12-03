@@ -109,22 +109,25 @@ class CWorldNode : public CGLLNode
 		uint32					GetFlags( )					const	{ return m_Flags; }
 
 		//sets the whole flag variable
-		void					SetFlags(uint32 dwFlags)			{ m_Flags=dwFlags; }
+		void					SetFlags(uint32 dwFlags)			{ uint32 diff = m_Flags ^ dwFlags; m_Flags=dwFlags; if(diff & (NODEFLAG_SELECTED | NODEFLAG_HIDDEN | NODEFLAG_FROZEN)) OnRenderFlagChanged(); }
 
 		//determines if a specific flag is set 
 		BOOL					IsFlagSet( uint32 dwFlag )	const	{ return m_Flags & dwFlag; }
 
 		//clears the specified flag
-		void					ClearFlag(uint32 dwFlag)			{ m_Flags &= ~dwFlag; }
+		void					ClearFlag(uint32 dwFlag)			{ uint32 diff = m_Flags & dwFlag; m_Flags &= ~dwFlag; if(diff & (NODEFLAG_SELECTED | NODEFLAG_HIDDEN | NODEFLAG_FROZEN)) OnRenderFlagChanged(); }
 
 		//turns on the specified flag
-		void					EnableFlag(uint32 dwFlag)			{ m_Flags |= dwFlag; }
+		void					EnableFlag(uint32 dwFlag)			{ uint32 diff = (~m_Flags) & dwFlag; m_Flags |= dwFlag; if(diff & (NODEFLAG_SELECTED | NODEFLAG_HIDDEN | NODEFLAG_FROZEN)) OnRenderFlagChanged(); }
 
 		//will either disable or enable the specified flag based upon the boolean
 		void					SetFlag(uint32 dwFlag, bool bVal)	{ if(bVal) { EnableFlag(dwFlag); } else { ClearFlag(dwFlag); } }
 
 		//toggles the specified flag
 		void					ToggleFlag(uint32 dwFlag)			{ SetFlag(dwFlag, !IsFlagSet(dwFlag)); }
+
+		// Called when visibility/selection/freeze flags change
+		virtual void			OnRenderFlagChanged()				{}
 		
 		const char *			GetNodeLabel( )				const	{ return m_lpszLabel; }
 		void					SetNodeLabel( const char *szLabel );

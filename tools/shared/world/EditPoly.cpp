@@ -97,6 +97,7 @@ CEditPoly::~CEditPoly()
 void CEditPoly::Term()
 {
 	m_Indices.SetSize(0);
+	if(m_pBrush) m_pBrush->MarkRenderDirty();
 }
 
 bool CEditPoly::LoadEditPolyTBW( CAbstractIO& InFile, CStringHolder *pStringHolder )
@@ -238,6 +239,7 @@ void CEditPoly::CopyAttributes( CBasePoly *pBase, CStringHolder *pStringHolder )
 	for(uint32 nCurrTex = 0; nCurrTex < NUM_TEXTURES; nCurrTex++)
 		GetTexture(nCurrTex).CopyTextureAttributes(&pOther->GetTexture(nCurrTex), pStringHolder);
 
+	if(m_pBrush) m_pBrush->MarkRenderDirty();
 }
 
 
@@ -321,6 +323,7 @@ BOOL CEditPoly::CopyEditPoly( CEditPoly *pPoly, BOOL bCopyIndices, CStringHolder
 
 	CopyAttributes( pPoly, pStringHolder );
 	m_pBrush = pPoly->m_pBrush;
+	if(m_pBrush) m_pBrush->MarkRenderDirty();
 	
 	return TRUE;
 }
@@ -338,6 +341,7 @@ void CEditPoly::Flip()
 
 	Normal() = -Normal();
 	Dist() = -Dist();
+	if(m_pBrush) m_pBrush->MarkRenderDirty();
 }
 
 
@@ -370,6 +374,7 @@ void CEditPoly::SetupBaseTextureSpace(uint32 nTex)
 void CEditPoly::SetTextureSpace(uint32 nTex, const LTVector& newO, const LTVector& newP, const LTVector& newQ)
 {
 	GetTexture(nTex).SetTextureSpace(GetTextureNormal(), newO, newP, newQ);
+	if(m_pBrush) m_pBrush->MarkRenderDirty();
 }
 
 // sets up OPQs based on uv coordinates for each vertex
@@ -396,6 +401,8 @@ bool CEditPoly::SetUVTextureSpace( uint32 nTex, const float* coords, const int t
 	Texture.SetO(vO);
 	Texture.SetP(vP);
 	Texture.SetQ(vQ);
+
+	if(bRV && m_pBrush) m_pBrush->MarkRenderDirty();
 
 	return bRV;
 }

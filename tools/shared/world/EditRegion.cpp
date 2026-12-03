@@ -90,8 +90,12 @@ static CWorldNode* RecurseAndFindNodeByID(CWorldNode *pRoot, uint32 nID)
 //could be in an incomplete state, but since it only stores it, it is safe
 #pragma warning(disable:4355)
 
+static uint32 g_NextRegionId = 1;
+
 CEditRegion::CEditRegion()
 {
+	m_nWorldRevision = 1;
+	m_nRegionId = g_NextRegionId++;
 	m_pStringHolder = &m_DefaultStringHolder;
 	m_pInfoString = "";
 
@@ -123,6 +127,7 @@ CEditRegion::~CEditRegion()
 
 void CEditRegion::Term()
 {
+	MarkWorldDirty();
 	ClearSelections();
 	ClearPathNodes();
 	m_RootNode.Term();
@@ -1790,7 +1795,10 @@ void CEditRegion::RemoveUnusedBrushes()
 			for( uint32 k=0; k < pBrush->m_Polies; k++ )
 				for(uint32 nCurrTex = 0; nCurrTex < CEditPoly::NUM_TEXTURES; nCurrTex++)
 					pBrush->m_Polies[k]->GetTexture(nCurrTex).UpdateTextureID();
+
+			pBrush->MarkRenderDirty();
 		}
+		MarkWorldDirty();
 	}
 
 #endif
@@ -1839,6 +1847,7 @@ void CEditRegion::UpdatePlanes(CLinkedList<CEditBrush*> *pBrushes)
 			pBrush->UpdatePlanes();
 		}
 	}
+	MarkWorldDirty();
 }
 
 void CEditRegion::GetBoxIntersectBrushes( CEditBrush *pTestBrush, CMoArray<CEditBrush*> &intersects )
@@ -2537,18 +2546,21 @@ CWorldNode* CEditRegion::AddNullNode(CWorldNode *pParentNode)
 void CEditRegion::AddNodeToRoot( CWorldNode *pNode )
 {
 	no_AttachNode(this, pNode, &m_RootNode);
+	MarkWorldDirty();
 }
 
 
 void CEditRegion::AttachNode( CWorldNode *pChild, CWorldNode *pParent )
 {
 	no_AttachNode(this, pChild, pParent);
+	MarkWorldDirty();
 }
 
 
 void CEditRegion::DetachNode( CWorldNode *pNode, BOOL bAttachToRoot )
 {
 	no_DetachNode(this, pNode, bAttachToRoot);
+	MarkWorldDirty();
 }
 
 
@@ -2783,6 +2795,7 @@ void CEditRegion::AddBrush(CEditBrush* pBrush)
 
 	//have the brush refer to us
 	pBrush->m_pRegion = this;
+	MarkWorldDirty();
 }
 
 //called when a brush is removed
@@ -2796,6 +2809,7 @@ void CEditRegion::RemoveBrush(CEditBrush* pBrush)
 
 	//clear the brush's reference to us
 	pBrush->m_pRegion = NULL;
+	MarkWorldDirty();
 }
 
 //called when a brush is modified, whether it be moved, or the vertices changed, etc.
@@ -2806,6 +2820,7 @@ void CEditRegion::UpdateBrushGeometry(CEditBrush* pBrush)
 
 	//first off, update the planes
 	pBrush->UpdatePlanes();
+	pBrush->MarkRenderDirty();
 }
 
 //updates everything about a brush, general case.

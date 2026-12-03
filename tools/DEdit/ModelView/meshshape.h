@@ -62,6 +62,8 @@ public:
 	//sets the filename of the texture for this shape
 	void			SetTextureFilename(const char* pszFilename);
 
+	uint32			GetRenderVersion() const { return m_nRenderVersion; }
+
 	//the internal file representation
 	struct DFileIdent_t*	m_pTextureFile;
 	
@@ -92,7 +94,7 @@ private:
 	//the indexed face list
 	uint16*			m_pTriangleList;
 
-
+	uint32			m_nRenderVersion;
 };
 
 #endif

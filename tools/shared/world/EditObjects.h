@@ -106,6 +106,7 @@ public:
 
 	virtual void			SetPos(const LTVector &v);		// Sets the position
 	virtual void			SetOr(const LTVector &v);		// Sets the rotation
+	virtual void			OnRenderFlagChanged();
 
 	CVector					GetUpperLeftCornerPos()		{ return GetPos(); }
 

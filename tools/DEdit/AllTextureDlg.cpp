@@ -603,6 +603,7 @@ void CAllTextureDlg::OnPopupTexturePaletteRemove()
 				pPoly = cPolyList[i];
 				pPoly->GetTexture(nCurrTex).m_pTextureName = pDoc->GetRegion()->m_pStringHolder->AddString("Default");
 				pPoly->GetTexture(nCurrTex).UpdateTextureID();
+				if(pPoly->m_pBrush) pPoly->m_pBrush->MarkRenderDirty();
 			}
 		}
 	}

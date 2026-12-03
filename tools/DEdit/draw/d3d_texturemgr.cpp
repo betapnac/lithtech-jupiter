@@ -6,8 +6,10 @@
 
 #include "bdefs.h"
 #include "draw_d3d.h"
+#include "d3d_texturemgr.h"
 #include "texture.h"
 #include "cyclemgr.h"
+#include <vector>
 
 
 #define NUM_VALID_TEXTURE_SIZES (sizeof(g_TextureSizes) / sizeof(g_TextureSizes[0]))
@@ -19,81 +21,43 @@
 
 typedef struct Direct3dTexture_t
 {
-	
-						Direct3dTexture_t()
-						{
-							m_Link.Init();
-							m_pSurface = NULL;
-							m_pTexture = NULL;
-							m_pSystemTexture = NULL;
-							m_pDrawMgr = NULL;
-							m_uMul = m_vMul = 1.0f;
-						}
-	
-	DLink				m_Link;
-	
-	LPDIRECTDRAWSURFACE4	m_pSurface;
-	IDirect3DTexture2		*m_pTexture;
+	Direct3dTexture_t()
+	{
+		m_Link.Init();
+		m_pTexture = NULL;
+		m_pSystemTexture = NULL;
+		m_pTexturesList = NULL;
+		m_uMul = m_vMul = 1.0f;
+	}
 
+	DLink				m_Link;
+	IDirect3DTexture9	*m_pTexture;
 	CTexture			*m_pSystemTexture;
-	D3DRender			*m_pDrawMgr;
+	DLink				*m_pTexturesList;
 	float				m_uMul, m_vMul;
 } Direct3dTexture;
-
 
 
 // ------------------------------------------------------------------------ //
 // Globals.
 // ------------------------------------------------------------------------ //
 
-DWORD g_TextureSizes[] = {4, 8, 16, 32, 64, 128, 256, 512};
+static DWORD g_TextureSizes[] = {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
 
 extern float g_TextureMipScale;
 extern float g_uMul, g_vMul;
 
-//detail texture settings
+// Detail texture settings
 extern float g_fDetailTextureScale;
 extern float g_fDetailTextureAngleCos;
 extern float g_fDetailTextureAngleSin;
 
+BOOL g_bDetailStageActive = FALSE;
 
 
 // ------------------------------------------------------------------------ //
-// Internals.
+// Helpers.
 // ------------------------------------------------------------------------ //
-
-static void d3d_UnloadTexture(Direct3dTexture *pTexture, int iBindingNumber)
-{
-	dl_Remove(&pTexture->m_Link);
-	
-	pTexture->m_pTexture->Release();
-	pTexture->m_pSurface->Release();
-	
-	if(pTexture->m_pSystemTexture)
-	{
-		pTexture->m_pSystemTexture->m_Bindings[iBindingNumber] = NULL;
-	}
-
-	delete pTexture;
-}
-
-
-// Sets D3D up to use this texture slot.
-static inline void d3d_SetupTextureSlot(D3DRender *pRender, Direct3dTexture *pTexture)
-{
-	HRESULT hResult;
-
-	// Setup coordinate multipliers.
-	g_uMul = pTexture->m_uMul * g_TextureMipScale;
-	g_vMul = pTexture->m_vMul * g_TextureMipScale;
-
-	// Move it to the end of the LRU.
-	dl_Remove(&pTexture->m_Link);
-	dl_Insert(pRender->m_Textures.m_pPrev, &pTexture->m_Link);
-
-	hResult = pRender->m_pDevice->SetTexture(0, pTexture->m_pTexture);
-}
-
 
 static inline bool d3d_IsPowerOfTwo(DWORD val)
 {
@@ -112,248 +76,204 @@ static DWORD d3d_CountMipLevels(DWORD width, DWORD height)
 	return mipCount;
 }
 
-LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface2(
-	D3DRender *pRender, 
-	DWORD width, 
-	DWORD height, 
-	DWORD extraCaps,
-	TextureFormat *pFormat)
+static void d3d_UnloadTexture(Direct3dTexture *pTexture, int iBindingNumber)
 {
-	DDSURFACEDESC2 desc;
-	LPDIRECTDRAWSURFACE4 pSurface;
-	HRESULT hResult;
+	if(!pTexture)
+		return;
 
-	const DWORD mipFilterCaps = pRender->m_ActiveCaps.dpcTriCaps.dwTextureFilterCaps;
-	const bool bCanMipmap =
-		((mipFilterCaps & (D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR)) != 0) &&
-		(width >= 2 && height >= 2) &&
-		d3d_IsPowerOfTwo(width) && d3d_IsPowerOfTwo(height);
+	dl_Remove(&pTexture->m_Link);
 
-	if(bCanMipmap)
+	if(pTexture->m_pTexture)
 	{
-		memset(&desc, 0, sizeof(desc));
-		desc.dwSize = sizeof(desc);
-		desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
-		desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
-		desc.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
-		desc.dwWidth = width;
-		desc.dwHeight = height;
-		desc.dwMipMapCount = d3d_CountMipLevels(width, height);
-		memcpy(&desc.ddpfPixelFormat, &pFormat->m_PF, sizeof(desc.ddpfPixelFormat));
-
-		hResult = pRender->m_pDirectDraw->CreateSurface(&desc, &pSurface, NULL);
-		if(hResult == DD_OK && pSurface)
-			return pSurface;
+		pTexture->m_pTexture->Release();
+		pTexture->m_pTexture = NULL;
 	}
 
-	memset(&desc, 0, sizeof(desc));
-	desc.dwSize = sizeof(desc);
-	desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
-	desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
-	desc.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
-	desc.dwWidth = width;
-	desc.dwHeight = height;
-	memcpy(&desc.ddpfPixelFormat, &pFormat->m_PF, sizeof(desc.ddpfPixelFormat));
+	if(pTexture->m_pSystemTexture &&
+	   pTexture->m_pSystemTexture->m_Bindings &&
+	   iBindingNumber >= 0 &&
+	   iBindingNumber < (int)pTexture->m_pSystemTexture->m_nBindings)
+	{
+		pTexture->m_pSystemTexture->m_Bindings[iBindingNumber] = NULL;
+	}
 
-	hResult = pRender->m_pDirectDraw->CreateSurface(&desc, &pSurface, NULL);
-	if(hResult == DD_OK)
-		return pSurface;
+	delete pTexture;
+}
+
+static void d3d_SetupTextureSlot(D3DRender *pRender, Direct3dTexture *pTexture)
+{
+	IDirect3DDevice9 *pDevice = pRender->GetD3D9Device();
+	DLink *pList = pRender->GetSharedTexturesList();
+	if(!pDevice || !pTexture)
+		return;
+
+	g_uMul = pTexture->m_uMul * g_TextureMipScale;
+	g_vMul = pTexture->m_vMul * g_TextureMipScale;
+
+	if(pList)
+	{
+		dl_Remove(&pTexture->m_Link);
+		dl_Insert(pList->m_pPrev, &pTexture->m_Link);
+	}
+
+	pDevice->SetTexture(0, pTexture->m_pTexture);
+}
+
+static void d3d_SetupDetailTextureSlot(D3DRender *pRender, Direct3dTexture *pTexture)
+{
+	IDirect3DDevice9 *pDevice = pRender->GetD3D9Device();
+	DLink *pList = pRender->GetSharedTexturesList();
+	if(!pDevice || !pTexture)
+		return;
+
+	if(pList)
+	{
+		dl_Remove(&pTexture->m_Link);
+		dl_Insert(pList->m_pPrev, &pTexture->m_Link);
+	}
+
+	pDevice->SetTexture(1, pTexture->m_pTexture);
+
+	if(GetApp()->GetOptions().GetDisplayOptions()->IsDetailTexAdditive())
+		pDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADDSIGNED);
 	else
-		return NULL;
+		pDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+
+	pDevice->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	pDevice->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CURRENT);
+	pDevice->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+	g_bDetailStageActive = TRUE;
 }
 
-
-LPDIRECTDRAWSURFACE4 d3d_CreateTextureSurface(D3DRender *pRender, DWORD width, DWORD height, DWORD extraCaps)
+static BOOL d3d_UploadRGB555Texture(IDirect3DTexture9 *pTexture, CDib *pDib, DWORD levels)
 {
-	return d3d_CreateTextureSurface2(pRender, width, height, extraCaps, pRender->m_pTextureFormat);
-}
-
-
-// Frees up a texture.  Returns FALSE if there aren't any textures to free up.
-static BOOL d3d_FreeSomeSpace(D3DRender *pRender)
-{
-	if(pRender->m_Textures.m_pNext == &pRender->m_Textures)
+	if(!pTexture || !pDib)
 		return FALSE;
 
-	d3d_UnloadTexture((Direct3dTexture*)pRender->m_Textures.m_pNext->m_pData, pRender->m_BindingNumber);
-	return TRUE;
-}
-
-
-static BOOL d3d_WriteRGB888ToSurface(
-	LPDIRECTDRAWSURFACE4 pSurface,
-	TextureFormat *pTexFormat,
-	const uint8 *pSrcRGB,
-	DWORD width,
-	DWORD height)
-{
-	DDSURFACEDESC2 desc;
-	memset(&desc, 0, sizeof(desc));
-	desc.dwSize = sizeof(desc);
-
-	if(pSurface->Lock(NULL, &desc, DDLOCK_WAIT, NULL) != DD_OK)
-		return FALSE;
-
-	const WORD rRightShift = (WORD)pTexFormat->m_RRightShift;
-	const WORD rLeftShift  = (WORD)pTexFormat->m_RLeftShift;
-	const WORD gRightShift = (WORD)pTexFormat->m_GRightShift;
-	const WORD gLeftShift  = (WORD)pTexFormat->m_GLeftShift;
-	const WORD bRightShift = (WORD)pTexFormat->m_BRightShift;
-	const WORD bLeftShift  = (WORD)pTexFormat->m_BLeftShift;
-
-	WORD *pCurOutLine = (WORD*)desc.lpSurface;
-	const DWORD outPixelPitch = desc.lPitch >> 1;
-	const DWORD writeW = LTMIN(width, desc.dwWidth);
-	const DWORD writeH = LTMIN(height, desc.dwHeight);
-
-	for(DWORD y = 0; y < writeH; ++y)
-	{
-		WORD *pOut = pCurOutLine;
-		const uint8 *pIn = pSrcRGB + (y * width * 3);
-		for(DWORD x = 0; x < writeW; ++x)
-		{
-			const WORD rPart = pIn[0];
-			const WORD gPart = pIn[1];
-			const WORD bPart = pIn[2];
-			*pOut++ = ((rPart >> rRightShift) << rLeftShift) |
-					  ((gPart >> gRightShift) << gLeftShift) |
-					  ((bPart >> bRightShift) << bLeftShift);
-			pIn += 3;
-		}
-		pCurOutLine += outPixelPitch;
-	}
-
-	pSurface->Unlock(NULL);
-	return TRUE;
-}
-
-static inline BOOL d3d_PutTextureIntoSurface(D3DRender *pRender, 
-	CTexture *pSystemTexture, LPDIRECTDRAWSURFACE4 pSurface, IDirect3DTexture2 *pTexture)
-{
-	CDib *pDib = pSystemTexture->m_pDib;
 	const DWORD baseW = (DWORD)pDib->GetWidth();
 	const DWORD baseH = (DWORD)pDib->GetHeight();
 	if(baseW == 0 || baseH == 0)
 		return FALSE;
 
-	CMoArray<uint8> curRGB;
-	CMoArray<uint8> nextRGB;
-	if(!curRGB.SetSize(baseW * baseH * 3))
+	std::vector<uint32> curLevel((size_t)baseW * (size_t)baseH);
+	std::vector<uint32> nextLevel;
+
+	const DWORD srcPitch = (DWORD)pDib->GetPitch();
+	const WORD *pSrcBuf = pDib->GetBuf16();
+	if(!pSrcBuf)
 		return FALSE;
 
-	// Unpack 5-5-5 CDib into RGB888 so mip levels can be box-filtered cleanly
-	uint8 *pDstRGB = curRGB.GetArray();
-	WORD *pCurInLine = pDib->GetBuf16();
 	for(DWORD y = 0; y < baseH; ++y)
 	{
-		WORD *pCurInPos = pCurInLine;
+		const WORD *pSrc = pSrcBuf + (size_t)y * (size_t)srcPitch;
+		uint32 *pDst = &curLevel[(size_t)y * (size_t)baseW];
 		for(DWORD x = 0; x < baseW; ++x)
 		{
-			const WORD px = *pCurInPos++;
-			*pDstRGB++ = (uint8)((px >> 7) & 0xF8);
-			*pDstRGB++ = (uint8)((px >> 2) & 0xF8);
-			*pDstRGB++ = (uint8)((px << 3) & 0xF8);
+			const WORD c = pSrc[x];
+			const uint32 r5 = (c >> 10) & 0x1F;
+			const uint32 g5 = (c >> 5) & 0x1F;
+			const uint32 b5 = c & 0x1F;
+			const uint32 r8 = (r5 << 3) | (r5 >> 2);
+			const uint32 g8 = (g5 << 3) | (g5 >> 2);
+			const uint32 b8 = (b5 << 3) | (b5 >> 2);
+			pDst[x] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
 		}
-		pCurInLine += pDib->GetPitch();
 	}
 
-	if(!d3d_WriteRGB888ToSurface(pSurface, pRender->m_pTextureFormat, curRGB.GetArray(), baseW, baseH))
-		return FALSE;
-
-	// Populate any attached mipmap chain levels down to 1x1
-	LPDIRECTDRAWSURFACE4 pCurSurf = pSurface;
-	DWORD curW = baseW;
-	DWORD curH = baseH;
-	while(curW > 1 || curH > 1)
+	DWORD w = baseW;
+	DWORD h = baseH;
+	for(DWORD level = 0; level < levels; ++level)
 	{
-		DDSCAPS2 mipCaps;
-		memset(&mipCaps, 0, sizeof(mipCaps));
-		mipCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP;
+		D3DLOCKED_RECT lr;
+		HRESULT hr = pTexture->LockRect(level, &lr, NULL, 0);
+		if(FAILED(hr))
+			return (level > 0) ? TRUE : FALSE;
 
-		LPDIRECTDRAWSURFACE4 pNextSurf = NULL;
-		if(pCurSurf->GetAttachedSurface(&mipCaps, &pNextSurf) != DD_OK || !pNextSurf)
-			break;
-
-		const DWORD nextW = (curW > 1) ? (curW >> 1) : 1;
-		const DWORD nextH = (curH > 1) ? (curH >> 1) : 1;
-		if(!nextRGB.SetSize(nextW * nextH * 3))
+		BYTE *pOutRow = (BYTE*)lr.pBits;
+		for(DWORD y = 0; y < h; ++y)
 		{
-			pNextSurf->Release();
-			break;
+			memcpy(pOutRow, &curLevel[(size_t)y * (size_t)w], (size_t)w * sizeof(uint32));
+			pOutRow += lr.Pitch;
 		}
+		pTexture->UnlockRect(level);
 
-		const uint8 *pSrc = curRGB.GetArray();
-		uint8 *pDst = nextRGB.GetArray();
+		if(level + 1 >= levels || (w == 1 && h == 1))
+			break;
+
+		const DWORD nextW = (w > 1) ? (w >> 1) : 1;
+		const DWORD nextH = (h > 1) ? (h >> 1) : 1;
+		nextLevel.resize((size_t)nextW * (size_t)nextH);
+
 		for(DWORD y = 0; y < nextH; ++y)
 		{
-			const DWORD y0 = (curH > 1) ? (y * 2) : 0;
-			const DWORD y1 = (curH > 1) ? (y0 + 1) : y0;
+			const DWORD sy0 = y * 2;
+			const DWORD sy1 = (sy0 + 1 < h) ? (sy0 + 1) : sy0;
+			const uint32 *row0 = &curLevel[(size_t)sy0 * (size_t)w];
+			const uint32 *row1 = &curLevel[(size_t)sy1 * (size_t)w];
+			uint32 *dstRow = &nextLevel[(size_t)y * (size_t)nextW];
+
 			for(DWORD x = 0; x < nextW; ++x)
 			{
-				const DWORD x0 = (curW > 1) ? (x * 2) : 0;
-				const DWORD x1 = (curW > 1) ? (x0 + 1) : x0;
-				const uint8 *p00 = pSrc + (y0 * curW + x0) * 3;
-				const uint8 *p10 = pSrc + (y0 * curW + x1) * 3;
-				const uint8 *p01 = pSrc + (y1 * curW + x0) * 3;
-				const uint8 *p11 = pSrc + (y1 * curW + x1) * 3;
+				const DWORD sx0 = x * 2;
+				const DWORD sx1 = (sx0 + 1 < w) ? (sx0 + 1) : sx0;
 
-				*pDst++ = (uint8)((p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2);
-				*pDst++ = (uint8)((p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2);
-				*pDst++ = (uint8)((p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2);
+				const uint32 c00 = row0[sx0];
+				const uint32 c10 = row0[sx1];
+				const uint32 c01 = row1[sx0];
+				const uint32 c11 = row1[sx1];
+
+				const uint32 r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF) + 2) >> 2;
+				const uint32 g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF) + 2) >> 2;
+				const uint32 b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF) + 2) >> 2;
+
+				dstRow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
 			}
 		}
 
-		d3d_WriteRGB888ToSurface(pNextSurf, pRender->m_pTextureFormat, nextRGB.GetArray(), nextW, nextH);
-
-		if(pCurSurf != pSurface)
-			pCurSurf->Release();
-		pCurSurf = pNextSurf;
-		curW = nextW;
-		curH = nextH;
-		curRGB.CopyArray(nextRGB);
+		curLevel.swap(nextLevel);
+		w = nextW;
+		h = nextH;
 	}
-
-	if(pCurSurf != pSurface)
-		pCurSurf->Release();
 
 	return TRUE;
 }
 
-
 static BOOL CheckTextureSize(D3DRender *pRender, DWORD width, DWORD height)
 {
-	return width <= pRender->m_ActiveCaps.dwMaxTextureWidth &&
-		height <= pRender->m_ActiveCaps.dwMaxTextureHeight;
+	const D3DCAPS9 &caps = pRender->GetD3D9Caps();
+	if(caps.MaxTextureWidth == 0 || caps.MaxTextureHeight == 0)
+		return TRUE;
+	return width <= caps.MaxTextureWidth && height <= caps.MaxTextureHeight;
 }
 
+static BOOL d3d_FreeSomeSpace(D3DRender *pRender)
+{
+	DLink *pList = pRender->GetSharedTexturesList();
+	if(!pList || pList->m_pNext == pList)
+		return FALSE;
+
+	d3d_UnloadTexture((Direct3dTexture*)pList->m_pNext->m_pData, 0);
+	return TRUE;
+}
 
 static Direct3dTexture* d3d_SetupNewTexture(D3DRender *pRender, CTexture *pInTexture)
 {
-	Direct3dTexture *pRet;
-	CDib *pDib;
-	DWORD extraCaps, width, height;
-	LPDIRECTDRAWSURFACE4 pSurface;
-	IDirect3DTexture2 *pTexture;
-	D3DTEXTUREHANDLE textureHandle;
-	BOOL bRet, bSpecialMipmap;
-	DWORD i, testWidth, testHeight;
-	int iMipmap;
-	DtxHeader *pHeader;
-	CTexture *pSystemTexture;
+	IDirect3DDevice9 *pDevice = pRender->GetD3D9Device();
+	DLink *pList = pRender->GetSharedTexturesList();
+	if(!pDevice || !pList || !pInTexture || !pInTexture->m_pDib)
+		return NULL;
 
-
-	pSystemTexture = pInTexture;
-	pDib = pSystemTexture->m_pDib;
-	bSpecialMipmap = FALSE;
-	iMipmap = 0;
+	CTexture *pSystemTexture = pInTexture;
+	CDib *pDib = pSystemTexture->m_pDib;
+	BOOL bSpecialMipmap = FALSE;
+	int iMipmap = 0;
 
 	if(!CheckTextureSize(pRender, pDib->GetWidth(), pDib->GetHeight()))
 	{
-		// See if there is an acceptable mipmap.
-		testWidth = pSystemTexture->m_Header.m_BaseWidth;
-		testHeight = pSystemTexture->m_Header.m_BaseHeight;
-		pHeader = &pSystemTexture->m_Header;
-		for(i=0; i < pHeader->m_nMipmaps; i++)
+		DWORD testWidth = pSystemTexture->m_Header.m_BaseWidth;
+		DWORD testHeight = pSystemTexture->m_Header.m_BaseHeight;
+		DtxHeader *pHeader = &pSystemTexture->m_Header;
+		for(DWORD i = 0; i < pHeader->m_nMipmaps; ++i)
 		{
 			if(CheckTextureSize(pRender, testWidth, testHeight))
 			{
@@ -361,323 +281,189 @@ static Direct3dTexture* d3d_SetupNewTexture(D3DRender *pRender, CTexture *pInTex
 				bSpecialMipmap = TRUE;
 				break;
 			}
-
 			testWidth >>= 1;
 			testHeight >>= 1;
 		}
-
-		// If we didn't find one, get outta here..
 		if(!bSpecialMipmap)
 			return NULL;
 	}
 
-	// Load the mipmap if we need to.
 	if(bSpecialMipmap)
 	{
 		pSystemTexture = dib_LoadMipmap(pInTexture->m_pIdent, iMipmap);
 		if(!pSystemTexture)
 			return NULL;
-
 		pDib = pSystemTexture->m_pDib;
-
-		// Make sure it's really valid.
-		if(!CheckTextureSize(pRender, pDib->GetWidth(), pDib->GetHeight()))
+		if(!pDib || !CheckTextureSize(pRender, pDib->GetWidth(), pDib->GetHeight()))
 		{
+			dib_DestroyDibTexture(pSystemTexture);
 			return NULL;
 		}
 	}
 
-	
-	// Try to create a surface.
-	if(pRender->m_ActiveCaps.dwDevCaps & D3DDEVCAPS_TEXTURESYSTEMMEMORY)
-		extraCaps = DDSCAPS_SYSTEMMEMORY;
-	else
-		extraCaps = DDSCAPS_VIDEOMEMORY;
+	const DWORD width = (DWORD)pDib->GetWidth();
+	const DWORD height = (DWORD)pDib->GetHeight();
+	const D3DCAPS9 &caps = pRender->GetD3D9Caps();
+	const bool bCanMip =
+		((caps.TextureCaps & D3DPTEXTURECAPS_MIPMAP) != 0) &&
+		(width >= 2 && height >= 2) &&
+		d3d_IsPowerOfTwo(width) && d3d_IsPowerOfTwo(height);
+
+	DWORD levels = bCanMip ? d3d_CountMipLevels(width, height) : 1;
+	IDirect3DTexture9 *pD3DTex = NULL;
+	HRESULT hr = E_FAIL;
 
 	while(1)
 	{
-		pSurface = d3d_CreateTextureSurface(pRender, pDib->GetWidth(), pDib->GetHeight(), extraCaps);
-		if(pSurface)
-		{
+		hr = pDevice->CreateTexture(width, height, levels, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &pD3DTex, NULL);
+		if(SUCCEEDED(hr) && pD3DTex)
 			break;
-		}
-		else
+
+		if(levels > 1)
 		{
-			// Try to free some texture memory.
-			if(!d3d_FreeSomeSpace(pRender))
-				return NULL;
+			levels = 1;
+			hr = pDevice->CreateTexture(width, height, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &pD3DTex, NULL);
+			if(SUCCEEDED(hr) && pD3DTex)
+				break;
+		}
+
+		if(!d3d_FreeSomeSpace(pRender))
+		{
+			if(bSpecialMipmap)
+				dib_DestroyDibTexture(pSystemTexture);
+			return NULL;
 		}
 	}
-	
-	// Get the IDirect3DTexture2.
-	pSurface->QueryInterface(IID_IDirect3DTexture2, (void**)&pTexture);
-	if(!pTexture)
+
+	const DWORD actualLevels = pD3DTex->GetLevelCount();
+	if(!d3d_UploadRGB555Texture(pD3DTex, pDib, actualLevels))
 	{
-		pSurface->Release();
+		pD3DTex->Release();
+		if(bSpecialMipmap)
+			dib_DestroyDibTexture(pSystemTexture);
 		return NULL;
 	}
 
-	// Translate colors and put the texture in video memory.
-	bRet = d3d_PutTextureIntoSurface(pRender, pSystemTexture, pSurface, pTexture);
-	if(!bRet)
-	{
-		pSurface->Release();
-		pTexture->Release();
-		return NULL;
-	}
-
-	
-	// Create the texture.
-	pRet = new Direct3dTexture;
+	Direct3dTexture *pRet = new Direct3dTexture;
 	pRet->m_Link.m_pData = pRet;
-	pRet->m_pTexture = pTexture;
-	pRet->m_pSurface = pSurface;
+	pRet->m_pTexture = pD3DTex;
 	pRet->m_pSystemTexture = pInTexture;
-	pRet->m_pDrawMgr = pRender;
-	pRet->m_uMul = 1.0f / (float)pSystemTexture->m_Header.m_BaseWidth;
-	pRet->m_vMul = 1.0f / (float)pSystemTexture->m_Header.m_BaseHeight;
+	pRet->m_pTexturesList = pList;
+	pRet->m_uMul = (1.0f / (float)pSystemTexture->m_Header.m_BaseWidth) * pInTexture->m_UIMipmapScale;
+	pRet->m_vMul = (1.0f / (float)pSystemTexture->m_Header.m_BaseHeight) * pInTexture->m_UIMipmapScale;
 
-	pRet->m_uMul *= pInTexture->m_UIMipmapScale;
-	pRet->m_vMul *= pInTexture->m_UIMipmapScale;
-
-	pInTexture->m_Bindings[pRender->m_BindingNumber] = pRet;
-
-	dl_Insert(pRender->m_Textures.m_pPrev, &pRet->m_Link);
+	pInTexture->m_Bindings[0] = pRet;
+	dl_Insert(pList->m_pPrev, &pRet->m_Link);
 
 	if(bSpecialMipmap)
-	{
 		dib_DestroyDibTexture(pSystemTexture);
-	}
 
 	return pRet;
 }
 
-
-static WORD d3d_GetBitCount(DWORD mask)
+static void d3d_EnsureBindingSlot(CTexture *pSystemTexture)
 {
-	WORD	i, bits=0;
-	
-	for(i=0; i < 32; i++)
-	{
-		if(mask & 1)
-			++bits;
+	if(!pSystemTexture)
+		return;
 
-		mask >>= 1;
-	}
+	if(pSystemTexture->m_nBindings >= 1 && pSystemTexture->m_Bindings)
+		return;
 
-	return bits;
-}
-
-
-static int d3d_GetFormatCode(TextureFormat *pFormat)
-{
-	// We only support 16 bit textures currently..
-	if(pFormat->m_PF.dwRGBBitCount != 16)
-		return -1;
-
-	if(pFormat->m_PF.dwFlags & DDPF_ALPHAPIXELS)
-	{
-		// We like alpha pixels a little better than normal so add 3 to its value.
-		return pFormat->m_RBits + pFormat->m_GBits + pFormat->m_BBits + 3;
-	}
-	else if(pFormat->m_PF.dwFlags & DDPF_RGB)
-	{
-		// The more color bits, the better!
-		return pFormat->m_RBits + pFormat->m_GBits + pFormat->m_BBits;
-	}
-
-	// Unsupported format.
-	return -1;
-}
-
-
-// --------------------------------------------------------------------------------- //
-// Gets the right and left shifts that you'll need to take and 8-bit color and turn
-// it into a WORD, given its mask (the bits it occupies) in a WORD.
-// --------------------------------------------------------------------------------- //
-
-static void d3d_GetMaskShifts(DWORD mask, DWORD *pRightShift, DWORD *pLeftShift)
-{
-	DWORD	bitCount = d3d_GetBitCount(mask);
-	DWORD	i, shift, testMask;
-
-	*pRightShift = 8 - bitCount;
-	
-	// Starting with the MSB of a WORD, find out where mask starts in the WORD.
-	testMask = 0x8000;
-	for(i=0; i < 16; i++)
-	{
-		if(testMask & mask)
-			break;
-		
-		testMask >>= 1;
-	}
-
-	shift = 16 - i;
-	*pLeftShift = shift - bitCount;
-}
-
-
-static HRESULT WINAPI d3d_TextureFormatCallback(LPDDPIXELFORMAT pPF, LPVOID pUser)
-{
-	TextureFormat *pFormat;
-	D3DRender *pRender = (D3DRender*)pUser;
-
-	// Copy the desc over.
-	pFormat = (TextureFormat*)dalloc(sizeof(TextureFormat));
-	memcpy(&pFormat->m_PF, pPF, sizeof(pFormat->m_PF));
-
-	pFormat->m_RBits = d3d_GetBitCount(pPF->dwRBitMask);
-	pFormat->m_GBits = d3d_GetBitCount(pPF->dwGBitMask);
-	pFormat->m_BBits = d3d_GetBitCount(pPF->dwBBitMask);
-	pFormat->m_ABits = d3d_GetBitCount(pPF->dwRGBAlphaBitMask);
-	
-	d3d_GetMaskShifts(pPF->dwRBitMask, &pFormat->m_RRightShift, &pFormat->m_RLeftShift);
-	d3d_GetMaskShifts(pPF->dwGBitMask, &pFormat->m_GRightShift, &pFormat->m_GLeftShift);
-	d3d_GetMaskShifts(pPF->dwBBitMask, &pFormat->m_BRightShift, &pFormat->m_BLeftShift);
-
-	pFormat->m_TextureCode = d3d_GetFormatCode(pFormat);
-
-	pFormat->m_Link.m_pData = pFormat;
-	dl_Insert(&pRender->m_TextureFormats, &pFormat->m_Link);	
-
-	return D3DENUMRET_OK;
-}
-
-
-static TextureFormat* d3d_SelectIdealTextureFormat(D3DRender *pRender)
-{
-	DLink *pCur;
-	TextureFormat *pFormat, *pBest=NULL;
-	int iBest = -1;
-
-	for(pCur=pRender->m_TextureFormats.m_pNext; pCur != &pRender->m_TextureFormats; pCur=pCur->m_pNext)
-	{
-		pFormat = (TextureFormat*)pCur->m_pData;
-
-		if(pFormat->m_TextureCode > iBest)
-		{
-			iBest = pFormat->m_TextureCode;
-			pBest = pFormat;
-		}
-	}
-
-	return pBest;
-}
-
-static void d3d_AddBinding(D3DRender* pRender, CTexture* pSystemTexture)
-{
-	//safety check
-	ASSERT(pRender);
-	ASSERT(pSystemTexture);
-
-	void **pNewBindings;
-
-	// Allocate the block for the binding
-	pNewBindings = (void**)dalloc(sizeof(void*) * (pRender->m_BindingNumber + 1));
-	memset(pNewBindings, 0, sizeof(void*) * (pRender->m_BindingNumber + 1));
-	memcpy(pNewBindings, pSystemTexture->m_Bindings, sizeof(void*) * pSystemTexture->m_nBindings);
-	
+	void **pNewBindings = (void**)dalloc(sizeof(void*));
+	pNewBindings[0] = NULL;
 	if(pSystemTexture->m_Bindings)
-	{
 		dfree(pSystemTexture->m_Bindings);
-	}
-
-	pSystemTexture->m_Bindings	= pNewBindings;
-	pSystemTexture->m_nBindings = pRender->m_BindingNumber + 1;
+	pSystemTexture->m_Bindings = pNewBindings;
+	pSystemTexture->m_nBindings = 1;
 }
 
-
-static BOOL d3d_SetupPolyTextureBase(D3DRender *pRender, DFileIdent* pTextureFile)
+static BOOL d3d_SetupPolyTextureBase(D3DRender *pRender, DFileIdent *pTextureFile)
 {
-	CTexture *pSystemTexture;
-	Direct3dTexture *pTexture;
-	void **pNewBindings;
-
-	if(!pTextureFile)
-	{
+	IDirect3DDevice9 *pDevice = pRender->GetD3D9Device();
+	if(!pDevice || !pTextureFile)
 		return FALSE;
-	}
 
-	// Get the system memory texture in memory.
-	pSystemTexture = dib_GetDibTexture(pTextureFile);	
+	CTexture *pSystemTexture = dib_GetDibTexture(pTextureFile);
 	if(!pSystemTexture)
 	{
-		pRender->m_pDevice->SetRenderState(D3DRENDERSTATE_TEXTUREHANDLE, 0);
+		pDevice->SetTexture(0, NULL);
 		return FALSE;
 	}
 
-	// Get its binding.
-	if(pRender->m_BindingNumber < pSystemTexture->m_nBindings)
+	d3d_EnsureBindingSlot(pSystemTexture);
+
+	Direct3dTexture *pTexture = (Direct3dTexture*)pSystemTexture->m_Bindings[0];
+	if(pTexture)
 	{
-		pTexture = (Direct3dTexture*)pSystemTexture->m_Bindings[pRender->m_BindingNumber];
-		if(pTexture)
-		{
-			d3d_SetupTextureSlot(pRender, pTexture);
-			return TRUE;
-		}
-	}
-	else
-	{
-		// Add bindings for it..
-		d3d_AddBinding(pRender, pSystemTexture);
+		d3d_SetupTextureSlot(pRender, pTexture);
+		return TRUE;
 	}
 
-	// No binding.. make a Direct3dTexture and get it in texture memory.
 	pTexture = d3d_SetupNewTexture(pRender, pSystemTexture);
 	if(pTexture)
 	{
 		d3d_SetupTextureSlot(pRender, pTexture);
 		return TRUE;
 	}
-	else
+
+	pDevice->SetTexture(0, NULL);
+	return FALSE;
+}
+
+static BOOL d3d_SetupDetailTexture(D3DRender *pRender, DFileIdent *pDetailFile, DFileIdent *pBaseTexFile)
+{
+	ASSERT(pRender);
+	if(!pDetailFile)
+		return FALSE;
+
+	CTexture *pSystemTexture = dib_GetDibTexture(pDetailFile);
+	if(!pSystemTexture)
 	{
-		pRender->m_pDevice->SetRenderState(D3DRENDERSTATE_TEXTUREHANDLE, 0);
+		d3d_UnsetDetailTexture(pRender);
 		return FALSE;
 	}
-}
 
-//(YF 1-10-01)
-
-// Sets D3D up to use this texture slot.
-static inline void d3d_SetupDetailTextureSlot(D3DRender *pRender, Direct3dTexture *pTexture)
-{
-	HRESULT hResult;
-
-	// Move it to the end of the LRU.
-	dl_Remove(&pTexture->m_Link);
-	dl_Insert(pRender->m_Textures.m_pPrev, &pTexture->m_Link);
-
-	hResult = pRender->m_pDevice->SetTexture( 1, pTexture->m_pTexture );
-
-	//blend mode could be either D3DTOP_ADDSIGNED or D3DTOP_MODULATE. 
-	if(GetApp()->GetOptions().GetDisplayOptions()->IsDetailTexAdditive())
+	CTexture *pBaseTex = dib_GetDibTexture(pBaseTexFile);
+	if(pBaseTex)
 	{
-		pRender->m_pDevice->SetTextureStageState( 1, D3DTSS_COLOROP, D3DTOP_ADDSIGNED);
-	}
-	else
-	{
-		pRender->m_pDevice->SetTextureStageState( 1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+		COptionsDisplay *pDisplayOpt = GetApp()->GetOptions().GetDisplayOptions();
+		g_fDetailTextureScale = pBaseTex->m_Header.GetDetailTextureScale() * pDisplayOpt->GetDetailTexScale();
+
+		const float fAngle = MATH_DEGREES_TO_RADIANS(
+			pDisplayOpt->GetDetailTexAngle() + pBaseTex->m_Header.GetDetailTextureAngle());
+		g_fDetailTextureAngleCos = (float)cos(fAngle);
+		g_fDetailTextureAngleSin = (float)sin(fAngle);
 	}
 
-	pRender->m_pDevice->SetTextureStageState( 1, D3DTSS_TEXCOORDINDEX, 1 );
+	d3d_EnsureBindingSlot(pSystemTexture);
+
+	Direct3dTexture *pTexture = (Direct3dTexture*)pSystemTexture->m_Bindings[0];
+	if(pTexture)
+	{
+		d3d_SetupDetailTextureSlot(pRender, pTexture);
+		return TRUE;
+	}
+
+	pTexture = d3d_SetupNewTexture(pRender, pSystemTexture);
+	if(pTexture)
+	{
+		d3d_SetupDetailTextureSlot(pRender, pTexture);
+		return TRUE;
+	}
+
+	d3d_UnsetDetailTexture(pRender);
+	return FALSE;
 }
-
-
-
 
 
 // ------------------------------------------------------------------------ //
 // Interface functions.
 // ------------------------------------------------------------------------ //
 
-
-//this function will, given the desired size for a texture, find the appropriate
-//size that should be used
 void d3d_FindTextureSize(uint32 nDesiredX, uint32 nDesiredY, uint32& nOutX, uint32& nOutY)
 {
 	nOutX = nOutY = 0;
-	for(uint32 nCurrSize = 0; nCurrSize < NUM_VALID_TEXTURE_SIZES; nCurrSize++)
+	for(uint32 nCurrSize = 0; nCurrSize < NUM_VALID_TEXTURE_SIZES; ++nCurrSize)
 	{
 		if((nOutX == 0) && (nDesiredX <= g_TextureSizes[nCurrSize]))
 			nOutX = g_TextureSizes[nCurrSize];
@@ -687,161 +473,127 @@ void d3d_FindTextureSize(uint32 nDesiredX, uint32 nDesiredY, uint32& nOutX, uint
 	}
 }
 
-
 void d3d_UnbindFromTexture(void *pBinding)
 {
-	Direct3dTexture *pTexture;
-
-	pTexture = (Direct3dTexture*)pBinding;
-	d3d_UnloadTexture(pTexture, pTexture->m_pDrawMgr->m_BindingNumber);
+	Direct3dTexture *pTexture = (Direct3dTexture*)pBinding;
+	d3d_UnloadTexture(pTexture, 0);
 }
-
 
 BOOL d3d_InitTextureStuff(D3DRender *pRender)
 {
-	DWORD i, j;
-	
-
-	// Select a texture format.
-	pRender->m_pDevice->EnumTextureFormats(d3d_TextureFormatCallback, pRender);
-
-	// Print out the texture formats.
-	pRender->m_pTextureFormat = d3d_SelectIdealTextureFormat(pRender);
-
-	if(!pRender->m_pTextureFormat)
-	{
-		AddDebugMessage("Couldn't find a supported texture format!");
-		return FALSE;
-	}
-
-	return TRUE;
+	return (pRender && pRender->GetD3D9Device() != NULL) ? TRUE : FALSE;
 }
-
 
 void d3d_TermTextureStuff(D3DRender *pRender)
 {
-	DLink *pCur, *pNext;
-
-	// Unload all the textures.
-	pCur = pRender->m_Textures.m_pNext;
-	while(pCur != &pRender->m_Textures)
-	{
-		pNext = pCur->m_pNext;
-		d3d_UnloadTexture((Direct3dTexture*)pCur->m_pData, pRender->m_BindingNumber);
-		pCur = pNext;
-	}
-
-	// Unload all the texture formats.
-	pCur = pRender->m_TextureFormats.m_pNext;
-	while(pCur != &pRender->m_TextureFormats)
-	{
-		pNext = pCur->m_pNext;
-		dfree(pCur->m_pData);
-		pCur = pNext;
-	}
-
-	dl_TieOff(&pRender->m_Textures);
-	dl_TieOff(&pRender->m_TextureFormats);
+	// Textures live on the shared D3D9 device; freed via d3d_UnloadAllSharedTextures().
+	(void)pRender;
 }
 
-void d3d_UnsetDetailTexture( D3DRender* pRender )
+void d3d_UnloadAllSharedTextures(DLink *pTexturesList)
 {
-	//disable this stage
-	pRender->m_pDevice->SetTextureStageState( 1, D3DTSS_COLOROP, D3DTOP_DISABLE );
+	if(!pTexturesList)
+		return;
+
+	DLink *pCur = pTexturesList->m_pNext;
+	while(pCur && pCur != pTexturesList)
+	{
+		DLink *pNext = pCur->m_pNext;
+		d3d_UnloadTexture((Direct3dTexture*)pCur->m_pData, 0);
+		pCur = pNext;
+	}
+	dl_TieOff(pTexturesList);
 }
 
-
-BOOL d3d_SetupDetailTexture(D3DRender *pRender, DFileIdent* pDetailFile,
-												DFileIdent* pBaseTexFile)
+void d3d_UnsetDetailTexture(D3DRender *pRender)
 {
-	ASSERT(pRender);
-
-	//make sure that we have a valid texture
-	if( !pDetailFile )
+	g_bDetailStageActive = FALSE;
+	IDirect3DDevice9 *pDevice = pRender ? pRender->GetD3D9Device() : NULL;
+	if(pDevice)
 	{
-		//this should be unneccessary
-		//d3d_UnsetDetailTexture( pRender );
-		return FALSE;
-	}
-
-	CTexture *pSystemTexture;
-	Direct3dTexture *pTexture;
-
-	// Get the system memory texture in memory.
-	pSystemTexture = dib_GetDibTexture( pDetailFile );
-	if( !pSystemTexture )
-	{
-		d3d_UnsetDetailTexture( pRender );
-		return FALSE;
-	}
-
-	//set up the scaling information for the detail texture rendering
-	CTexture* pBaseTex = dib_GetDibTexture( pBaseTexFile );
-	if(pBaseTex)
-	{
-		COptionsDisplay* pDisplayOpt = GetApp()->GetOptions().GetDisplayOptions();
-
-		g_fDetailTextureScale = pBaseTex->m_Header.GetDetailTextureScale() *
-							pDisplayOpt->GetDetailTexScale();
-
-		float fAngle = MATH_DEGREES_TO_RADIANS(	pDisplayOpt->GetDetailTexAngle() + 
-												pBaseTex->m_Header.GetDetailTextureAngle());
-
-		g_fDetailTextureAngleCos = (float)cos(fAngle);
-		g_fDetailTextureAngleSin = (float)sin(fAngle);
-	}
-
-	// Get its binding.
-	if(pRender->m_BindingNumber < pSystemTexture->m_nBindings)
-	{
-		pTexture = (Direct3dTexture*)pSystemTexture->m_Bindings[pRender->m_BindingNumber];
-		if(pTexture)
-		{
-			d3d_SetupDetailTextureSlot(pRender, pTexture);
-			return TRUE;
-		}
-	}
-	else
-	{
-		// Add bindings for it..
-		d3d_AddBinding(pRender, pSystemTexture);
-	}
-
-	// No binding.. make a Direct3dTexture and get it in texture memory.
-	pTexture = d3d_SetupNewTexture(pRender, pSystemTexture);
-	if(pTexture)
-	{
-		d3d_SetupDetailTextureSlot(pRender, pTexture);
-		return TRUE;
-	}
-	else
-	{
-		d3d_UnsetDetailTexture( pRender );
-		return FALSE;
+		pDevice->SetTexture(1, NULL);
+		pDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+		pDevice->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
 	}
 }
 
 BOOL d3d_SetupPolyTexture(D3DRender *pRender, DFileIdent_t *pTextureFile, DFileIdent_t *pDetailFile)
 {
-	if(!pTextureFile)
+	if(!pRender || !pTextureFile)
 		return FALSE;
 
-	BOOL retval = d3d_SetupPolyTextureBase( pRender, pTextureFile );
-
-	// begin yf 1-10-01
-	// setup detail texture
-	if( retval && GetApp()->GetOptions().GetDisplayOptions()->IsDetailTexEnabled() )
+	BOOL retval = d3d_SetupPolyTextureBase(pRender, pTextureFile);
+	if(retval && GetApp()->GetOptions().GetDisplayOptions()->IsDetailTexEnabled())
 	{
-		d3d_SetupDetailTexture( pRender, pDetailFile, pTextureFile );
+		if(!d3d_SetupDetailTexture(pRender, pDetailFile, pTextureFile))
+		{
+			d3d_UnsetDetailTexture(pRender);
+		}
+		else
+		{
+			d3d_ApplyTextureTransforms(pRender, TRUE);
+			return TRUE;
+		}
 	}
 	else
 	{
-		d3d_UnsetDetailTexture( pRender );
+		d3d_UnsetDetailTexture(pRender);
 	}
 
+	if(retval)
+	{
+		d3d_ApplyTextureTransforms(pRender, FALSE);
+	}
 	return retval;
 }
 
+void d3d_ApplyTextureTransforms(D3DRender *pRender, BOOL bHasDetail)
+{
+	IDirect3DDevice9 *pDevice = pRender ? pRender->GetD3D9Device() : NULL;
+	if(!pDevice)
+		return;
 
+	D3DMATRIX m0;
+	memset(&m0, 0, sizeof(m0));
+	m0._11 = g_uMul;
+	m0._22 = g_vMul;
+	m0._33 = 1.0f;
+	m0._44 = 1.0f;
+	pDevice->SetTransform(D3DTS_TEXTURE0, &m0);
+	pDevice->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+	pDevice->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
 
+	if(bHasDetail)
+	{
+		D3DMATRIX m1;
+		memset(&m1, 0, sizeof(m1));
+		const float s0 = g_uMul * g_fDetailTextureScale;
+		const float s1 = g_vMul * g_fDetailTextureScale;
+		m1._11 = s0 * g_fDetailTextureAngleCos;
+		m1._21 = s1 * -g_fDetailTextureAngleSin;
+		m1._12 = s0 * g_fDetailTextureAngleSin;
+		m1._22 = s1 * g_fDetailTextureAngleCos;
+		m1._33 = 1.0f;
+		m1._44 = 1.0f;
+		pDevice->SetTransform(D3DTS_TEXTURE1, &m1);
+		pDevice->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+		pDevice->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+	}
+	else
+	{
+		pDevice->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+	}
+}
 
+void d3d_ResetTextureTransforms(D3DRender *pRender)
+{
+	g_bDetailStageActive = FALSE;
+	IDirect3DDevice9 *pDevice = pRender ? pRender->GetD3D9Device() : NULL;
+	if(!pDevice)
+		return;
+
+	pDevice->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+	pDevice->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+	pDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	pDevice->SetTexture(1, NULL);
+}

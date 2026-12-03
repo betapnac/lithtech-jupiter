@@ -218,6 +218,7 @@ void ReplaceNode_Execute(CUndoMgr *pMgr, CEditAction *pInputAction)
 					pNode->AsBrush()->m_Polies[i]->GetTexture(nCurrTex).UpdateTextureID();
 				}
 			}
+			pNode->AsBrush()->MarkRenderDirty();
 		}
 
 		ASSERT(pRegion->CheckNodes() == NULL);

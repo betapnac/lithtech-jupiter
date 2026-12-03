@@ -279,6 +279,10 @@ public:
 
 	CPrefabMgr*				GetPrefabMgr()		{return &m_PrefabMgr;}
 
+	uint32					GetWorldRevision() const { return m_nWorldRevision; }
+	uint32					GetRegionId() const		 { return m_nRegionId; }
+	void					MarkWorldDirty()		 { ++m_nWorldRevision; }
+
 // World node (and CWorldNodeView) information.
 public:
 
@@ -329,6 +333,8 @@ public:
 	
 private:
 
+	uint32					m_nWorldRevision;
+	uint32					m_nRegionId;
 	CPrefabMgr				m_PrefabMgr;
 };
 

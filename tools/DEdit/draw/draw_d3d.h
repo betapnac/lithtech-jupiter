@@ -4,45 +4,50 @@
 // ---------------------------------------------------------------
 //
 
-// Defines structures used by DEdit's d3d renderer.
+// Defines structures used by DEdit's Direct3D 9 GPU renderer.
 #ifndef __DRAW_D3D_H__
 #define __DRAW_D3D_H__
 
 	#include "drawmgr.h"
 	#include "regiondoc.h"
 	#include "regionview.h"
-	#ifdef DIRECT3D_VERSION
-		#undef DIRECT3D_VERSION
-	#endif
-	#define DIRECT3D_VERSION 0x0700
-	#include "ddraw.h"
-	#include "d3d.h"
+	#include <d3d9.h>
 	#include "edithelpers.h"
 	#include "drawbase.h"
 
 
-	typedef struct TextureFormat_t
+	struct GPUWorldVert
 	{
-		DDPIXELFORMAT	m_PF;
-		
-		// The texture type.
-		// Higher numbers are better.  -1 means we don't support this format.
-		int			m_TextureCode;
-		
-		// How many bits for r, g, and b (if not palettized).
-		DWORD		m_RBits, m_GBits, m_BBits, m_ABits;
+		float	x, y, z;
+		DWORD	color;
+		float	tu, tv;
+	};
 
-		// Shifting information for converting colors.
-		// Note: there is no need for an alpha shift, because you can just
-		//       OR by the (1-bit) alpha mask to turn alpha on in a pixel.
-		DWORD		m_RRightShift, m_RLeftShift;
-		DWORD		m_GRightShift, m_GLeftShift;
-		DWORD		m_BRightShift, m_BLeftShift;
+	struct GPULineVert
+	{
+		float	x, y, z;
+		DWORD	color;
+	};
 
-		DLink		m_Link;
-	} TextureFormat;
+	struct GPUModelVert
+	{
+		float	x, y, z;
+		float	nx, ny, nz;
+		float	tu, tv;
+	};
 
-	
+	struct GPUScreenVert
+	{
+		float	sx, sy, sz, rhw;
+		DWORD	color;
+	};
+
+	#define GPU_WORLDVERT_FVF	(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+	#define GPU_LINEVERT_FVF	(D3DFVF_XYZ | D3DFVF_DIFFUSE)
+	#define GPU_MODELVERT_FVF	(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1)
+	#define GPU_SCREENVERT_FVF	(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+
+
 	class D3DRender : public DrawBase
 	{
 	public:
@@ -52,7 +57,15 @@
 
 		BOOL		Init(int deviceNum, int renderMode, CRect *pRect);
 		void		Term();
-	
+
+		// Shared D3D9 device & swapchain management
+		IDirect3DDevice9*	GetD3D9Device() const;
+		const D3DCAPS9&		GetD3D9Caps() const;
+		DLink*				GetSharedTexturesList();
+		int					GetSharedBindingNumber() const { return 0; }
+		void				InvalidateSwapChain();
+		bool				RecreateSwapChain();
+
 	// Overrides.
 	public:
 
@@ -64,78 +77,73 @@
 		void		DrawTexturedPoly(CEditPoly *pPoly);
 		void		DrawTintedTexturedPoly(CEditPoly* pPoly, DWORD nTintColor);
 
-		//provides full control over rendering a textured polygon
-		void		DrawTexturedPoly(	TLVertex* pVerts, uint32 nNumVerts,  
-										BOOL bTint, DWORD nTintColor, DFileIdent_t *pTextureFile, 
+		// Provides full control over rendering a textured polygon (camera-space vertices)
+		void		DrawTexturedPoly(	TLVertex* pVerts, uint32 nNumVerts,
+										BOOL bTint, DWORD nTintColor, DFileIdent_t *pTextureFile,
 										DFileIdent_t *pDetailFile, DWORD nFlatShade, uint32 nClipMask = 0xFFFFFFFF);
 
 		void		DrawLine(TLVertex *pVerts);
 		void		DrawVert(CVector &pos, DWORD borderColor, DWORD fillColor, int nSize);
-		
-		//draws a model for the specified object
+
+		// Draws a model for the specified object on GPU
 		virtual void	DrawModel(CBaseEditObj* pObject, uint32 nMode, CMeshShapeList* pShapeList, LTMatrix& mObjTrans);
 
 		BOOL		ZEnable(BOOL bEnable);
 
+		// GPU scene acceleration overrides used by DrawBase
+		virtual bool	HasGPUSceneRenderer() const { return true; }
+		virtual void	DrawWorldLine(const LTVector &p1, const LTVector &p2, DWORD color);
+		virtual void	FlushWorldLines();
+		virtual void	RenderGPUScene();
 
 	public:
 
 		void		InitVars();
-
+		void		SetupCameraProjectionMatrices();
+		void		ApplyBlendTintState(BOOL bTint, DWORD nTintColor);
+		void		ClearBlendTintState();
 
 	public:
 
-		//determines if we are going to be displaying lightmaps this update
+		// Determines if we are going to be displaying lightmaps this update
 		bool					m_bDisplayLightMaps;
 
-		//determines if we will be displaying vertex lit polygons this update
+		// Determines if we will be displaying vertex lit polygons this update
 		bool					m_bDisplayVertexLight;
 
-		//determines if we will be shading the brush polygons this update
+		// Determines if we will be shading the brush polygons this update
 		bool					m_bShadePolygons;
 
-
-		// Used to determine the Z format we'll be using.
-		BOOL					m_bGotZFormat;
-		DDPIXELFORMAT			m_ZFormat;
-
 		BOOL					m_bPerspectiveProjection;
-		CDibMgr					*m_pDibMgr;	
+		BOOL					m_bZEnabled;
+		CDibMgr					*m_pDibMgr;
 		DLink					m_Link;
-		
-		LPDIRECTDRAW4			m_pDirectDraw;
-		LPDIRECT3D3				m_pDirect3d;
-		LPDIRECTDRAWSURFACE4	m_pSurface;
-		LPDIRECTDRAWSURFACE4	m_pZSurface;
-		LPDIRECTDRAWSURFACE4	m_pPrimarySurface;
-		LPDIRECT3DDEVICE3		m_pDevice;
-		LPDIRECT3DMATERIAL3		m_pMaterial;
-		LPDIRECT3DVIEWPORT3		m_pViewport;
-		LPDIRECTDRAWCLIPPER		m_pClipper;
+
+		IDirect3DSwapChain9		*m_pSwapChain;
+		IDirect3DSurface9		*m_pBackBuffer;
+		IDirect3DSurface9		*m_pDepthStencil;
 
 		DWORD					m_SurfaceWidth, m_SurfaceHeight;
-
-		// Device caps.
-		D3DDEVICEDESC			m_Caps;
-		D3DDEVICEDESC			m_ActiveCaps;
-
-		// All the texture formats supported by this card.
-		DLink					m_TextureFormats;
-		TextureFormat			*m_pTextureFormat; // The texture format we chose to use.
-
-		DLink					m_Textures;
-		int						m_BindingNumber;  // Each drawmgr gets a unique number..
-
 		int						m_DeviceNum, m_RenderMode;
+		int						m_BindingNumber;
+
+		// Dynamic world-space line batching buffer
+		GPULineVert				*m_pLineBatch;
+		uint32					m_nLineBatchCount;
+		uint32					m_nLineBatchCapacity;
 
 	protected:
 
-		//used for internally drawing a textured poly, with or without tint
 		void		InternalDrawTexturedPoly(CEditPoly* pPoly, BOOL bTint, DWORD nTintColor);
+		void		DrawSingleBrushGPU(CEditBrush *pBrush, BOOL bSolid, BOOL bWireframe,
+										   BOOL bTint, DWORD nTintColor, DWORD nWireColor,
+										   uint32 nShadeMode, const LTMatrix *pWorldMat = NULL);
+		void		DrawSinglePrefabGPU(CPrefabRef *pPrefabRef, BOOL bSolidPass, BOOL bWirePass);
 	};
 
 
+	// Releases GPU vertex/index buffers cached for a CMeshShape
+	void d3d_ReleaseMeshShapeCache(void *pMeshShape);
+
+
 #endif  // __DRAW_D3D_H__
-
-
-

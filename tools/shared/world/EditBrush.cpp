@@ -33,6 +33,7 @@ CEditBrush::CEditBrush()
 	m_Type			= Node_Brush;
 
 	m_pRegion		= NULL;
+	m_nRenderRevision = 1;
 
 	m_Polies.SetCacheSize( 15 );
 	m_Points.SetCacheSize( 15 );
@@ -40,6 +41,13 @@ CEditBrush::CEditBrush()
 	r = g = b = 255;
 
 	SetFlag(BRUSHFLAG_VISIBLE, true);
+}
+
+void CEditBrush::MarkRenderDirty()
+{
+	++m_nRenderRevision;
+	if(m_pRegion)
+		m_pRegion->MarkWorldDirty();
 }
 
 
@@ -51,6 +59,7 @@ CEditBrush::~CEditBrush()
 
 void CEditBrush::Term()
 {
+	MarkRenderDirty();
 	DeleteAndClearArray( m_Polies );
 	m_Points.Term();
 
@@ -161,6 +170,7 @@ BOOL CEditBrush::LoadLTA( CLTANode* pNode, CStringHolder *pStringHolder )
 
 	UpdatePlanes();
 	UpdateBoundingInfo();
+	MarkRenderDirty();
 
 	return TRUE;
 }
@@ -271,6 +281,7 @@ bool CEditBrush::LoadTBW( CAbstractIO& InFile, CStringHolder *pStringHolder )
 
 	UpdatePlanes();
 	UpdateBoundingInfo();
+	MarkRenderDirty();
 
 	return true;
 }
@@ -387,6 +398,7 @@ void CEditBrush::CopyEditBrush( CEditBrush *pOther, CStringHolder *pStringHolder
 	r = pOther->r;
 	g = pOther->g;
 	b = pOther->b;
+	MarkRenderDirty();
 }
 
 
@@ -648,6 +660,7 @@ void CEditBrush::RemoveVertex( uint32 iVert )
 		m_Polies[i]->DecrementPoints( iVert );
 
 	m_Points.Remove( iVert );
+	MarkRenderDirty();
 }
 
 
@@ -720,12 +733,14 @@ void CEditBrush::FlipNormals()
 {
 	for( uint32 i=0; i < m_Polies; i++ )
 		m_Polies[i]->Flip();
+	MarkRenderDirty();
 }
 
 void CEditBrush::UpdatePlanes()
 {
 	for( uint32 i=0; i < m_Polies; i++ )
 		m_Polies[i]->UpdatePlane();
+	MarkRenderDirty();
 }
 
 
@@ -829,6 +844,7 @@ void CEditBrush::UpdateBSphere()
 	}
 
 	m_BoundingSphere.Init(vCenter, (float)sqrt(fMaxRadSqr));
+	MarkRenderDirty();
 }
 
 uint32 CEditBrush::AddVertOrGetClosest(const LTVector& vPos, CReal fThreshold)

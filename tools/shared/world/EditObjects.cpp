@@ -1223,3 +1223,9 @@ LTRESULT CBaseEditObj::GetPropGeneric( const char* pObjName, const char* pPropNa
 }
 
 #endif // DIRECTEDITOR_BUILD
+
+void CBaseEditObj::OnRenderFlagChanged()
+{
+	if(m_pRegion)
+		m_pRegion->MarkWorldDirty();
+}

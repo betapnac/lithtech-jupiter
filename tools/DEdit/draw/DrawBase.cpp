@@ -13,24 +13,6 @@
 
 #define NORMAL_LINE_LENGTH		15
 
-//Rendering flags, used to control how the scene is drawn
-
-//control how brushes should be rendered
-#define RENDERFLAG_BRUSHNOFILL			0x0001
-#define RENDERFLAG_BRUSHNOWIREFRAME		0x0002
-#define RENDERFLAG_BRUSHONLYSELECTED	0x0004
-#define RENDERFLAG_BRUSHNOTSELECTED		0x0008
-
-//control how objects are rendered
-#define RENDERFLAG_OBJECTNOBASE			0x0010
-#define RENDERFLAG_OBJECTNOEXTRA		0x0020
-
-//disable certain types of objects
-#define RENDERFLAG_NOBRUSH				0x0400
-#define RENDERFLAG_NOPATCH				0x0800
-#define RENDERFLAG_NOOBJECT				0x1000
-#define RENDERFLAG_NOPREFABREF			0x2000
-
 
 // Used while drawing paths.
 class PathInfo
@@ -240,65 +222,72 @@ void DrawBase::Draw()
 		DrawEditGrid(&m_pView->EditGrid());
 	}
 
-	//setup the flags for rendering the world....This needs to be handled differently
-	//depending on if lines are Z buffered or not
-	if(m_pView->IsPerspectiveViewType())
+	if(HasGPUSceneRenderer())
 	{
-		if(m_pDisplayOptions->IsZBufferLines())
-		{
-			//lines are Z buffered, we can render however we want.
-			m_nRenderFlags = 0;
-
-			// Draw the contents of the node tree
-			DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
-
-			//draw the selection box
-			if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
-			{
-				DrawSelectedBrushBox();
-			}
-
-			// Draw all the decals
-			DrawDecals();
-		}
-		else
-		{
-			//we don't have the luxury of Z buffered lines, so first we need to draw all of the
-			//solids...
-			m_nRenderFlags = RENDERFLAG_BRUSHNOWIREFRAME | RENDERFLAG_OBJECTNOEXTRA;
-			DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
-
-			// Draw the decals
-			DrawDecals();
-
-			if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
-			{
-				DrawSelectedBrushBox();
-			}
-
-			//now that solid stuff has been rendered, render the wireframes
-			m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_OBJECTNOBASE;
-			DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
-		}
+		RenderGPUScene();
 	}
 	else
 	{
-		//we are in ortho view.... we can make some optimizations on this
-		
-		//draw the normal world brushes
-		m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_BRUSHNOTSELECTED | 
-						 RENDERFLAG_OBJECTNOEXTRA;
-		DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
-
-		if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
+		//setup the flags for rendering the world....This needs to be handled differently
+		//depending on if lines are Z buffered or not
+		if(m_pView->IsPerspectiveViewType())
 		{
-			DrawSelectedBrushBox();
+			if(m_pDisplayOptions->IsZBufferLines())
+			{
+				//lines are Z buffered, we can render however we want.
+				m_nRenderFlags = 0;
+
+				// Draw the contents of the node tree
+				DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+
+				//draw the selection box
+				if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
+				{
+					DrawSelectedBrushBox();
+				}
+
+				// Draw all the decals
+				DrawDecals();
+			}
+			else
+			{
+				//we don't have the luxury of Z buffered lines, so first we need to draw all of the
+				//solids...
+				m_nRenderFlags = RENDERFLAG_BRUSHNOWIREFRAME | RENDERFLAG_OBJECTNOEXTRA;
+				DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+
+				// Draw the decals
+				DrawDecals();
+
+				if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
+				{
+					DrawSelectedBrushBox();
+				}
+
+				//now that solid stuff has been rendered, render the wireframes
+				m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_OBJECTNOBASE;
+				DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+			}
 		}
-	
-		//now draw all the selections and object extras so that they lie on top
-		m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_BRUSHONLYSELECTED | 
-						 RENDERFLAG_OBJECTNOBASE;
-		DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+		else
+		{
+			//we are in ortho view.... we can make some optimizations on this
+			
+			//draw the normal world brushes
+			m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_BRUSHNOTSELECTED | 
+							 RENDERFLAG_OBJECTNOEXTRA;
+			DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+
+			if( (m_pView->GetEditMode() == BRUSH_EDITMODE || m_pView->GetEditMode() == OBJECT_EDITMODE) && (m_pView->GetRegion()->m_Selections > 0) )
+			{
+				DrawSelectedBrushBox();
+			}
+		
+			//now draw all the selections and object extras so that they lie on top
+			m_nRenderFlags = RENDERFLAG_BRUSHNOFILL | RENDERFLAG_BRUSHONLYSELECTED | 
+							 RENDERFLAG_OBJECTNOBASE;
+			DrawNode(m_pView->GetRegion()->GetRootNode(), NULL);
+		}
 	}
 
 	DrawDrawingPoly();
@@ -316,6 +305,8 @@ void DrawBase::Draw()
 	{
 		DrawHandles();
 	}
+
+	FlushWorldLines();
 }
 
 
@@ -353,6 +344,12 @@ void DrawBase::Draw3dLine2(TLVertex &vert1, TLVertex &vert2)
 
 void DrawBase::TransformAndDrawLine(const CVector &Pt1, const CVector &Pt2, DWORD lineColor)
 {
+	if(HasGPUSceneRenderer())
+	{
+		DrawWorldLine(Pt1, Pt2, lineColor);
+		return;
+	}
+
 	TLVertex verts[2];
 
 	m_pView->m_Transform.Apply(Pt1, verts[0].m_Vec);
@@ -2215,6 +2212,16 @@ void DrawBase::DrawSelections()
 	//now draw the geometry mode specific selections (verts, edges, etc)
 	if(m_pView->GetEditMode() == GEOMETRY_EDITMODE)
 	{
+		CEditBrush *pLastSetupBrush = NULL;
+		auto ensureBrushSetup = [&](CEditBrush *pTargetBrush)
+		{
+			if(pTargetBrush && pTargetBrush != pLastSetupBrush)
+			{
+				SetupBrush(pTargetBrush, NULL);
+				pLastSetupBrush = pTargetBrush;
+			}
+		};
+
 		// Draw the immediate polygon.
 		CPolyRefArray &taggedPolies=m_pView->TaggedPolies();
 		for(i=0; i < taggedPolies; i++)
@@ -2222,6 +2229,7 @@ void DrawBase::DrawSelections()
 			if(taggedPolies[i].IsValid())
 			{
 				pPoly = taggedPolies[i]();
+				ensureBrushSetup(pPoly->m_pBrush);
 
 				//don't bother if it isn't visible
 				if(!pPoly->m_pBrush->IsVisible())
@@ -2247,6 +2255,7 @@ void DrawBase::DrawSelections()
 		for(vertPos=pTaggedVerts->GenBegin(); pTaggedVerts->GenIsValid(vertPos); )
 		{
 			CVertRef &VertRef = pTaggedVerts->GenGetNext(vertPos);
+			ensureBrushSetup(VertRef.m_pBrush);
 
 			if(VertRef.m_pBrush->IsVisible() && VertRef().IsInFrustum())
 			{				
@@ -2258,6 +2267,7 @@ void DrawBase::DrawSelections()
 		// Draw the immediate vert.		
 		if(m_pView->IVert().IsValid())
 		{
+			ensureBrushSetup(m_pView->IVert().m_pBrush);
 			if(m_pView->IVert().m_pBrush->IsVisible())
 			{
 				CEditVert &vert = m_pView->IVert()();

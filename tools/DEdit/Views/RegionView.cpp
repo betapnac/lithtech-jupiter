@@ -2557,6 +2557,7 @@ void CRegionView::OnApplyTexture()
 						pBrush->m_Polies[k]->GetTexture(GetCurrTexture()).m_pTextureName = pCurTexName;
 						pBrush->m_Polies[k]->GetTexture(GetCurrTexture()).UpdateTextureID();
 					}
+					pBrush->MarkRenderDirty();
 				}
 			}
 		}
@@ -2571,6 +2572,7 @@ void CRegionView::OnApplyTexture()
 			
 			IPoly()()->GetTexture(GetCurrTexture()).m_pTextureName = pCurTexName;
 			IPoly()()->GetTexture(GetCurrTexture()).UpdateTextureID();
+			if(IPoly().m_pBrush) IPoly().m_pBrush->MarkRenderDirty();
 		}
 	}
 
@@ -2639,6 +2641,7 @@ void CRegionView::OnRemoveTexture()
 					pBrush->m_Polies[k]->GetTexture(GetCurrTexture()).m_pTextureName = "Default";
 					pBrush->m_Polies[k]->GetTexture(GetCurrTexture()).UpdateTextureID();
 				}
+				pBrush->MarkRenderDirty();
 			}
 		}
 	}
@@ -2652,6 +2655,7 @@ void CRegionView::OnRemoveTexture()
 			
 			IPoly()()->GetTexture(GetCurrTexture()).m_pTextureName = "Default";
 			IPoly()()->GetTexture(GetCurrTexture()).UpdateTextureID();
+			if(IPoly().m_pBrush) IPoly().m_pBrush->MarkRenderDirty();
 		}
 	}
 
@@ -2994,6 +2998,7 @@ void CRegionView::ReplaceTextures(bool bSelectedOnly)
 			{
 				pPoly->GetTexture(GetCurrTexture()).m_pTextureName = pRegion->m_pStringHolder->AddString(szTextName);
 				pPoly->GetTexture(GetCurrTexture()).UpdateTextureID();
+				if(pPoly->m_pBrush) pPoly->m_pBrush->MarkRenderDirty();
 			}
 		}
 	}

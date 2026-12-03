@@ -293,14 +293,6 @@ target_include_directories(DEdit PRIVATE
 	"${LT_ROOT}/libs/dtxmgr"
 	"C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.52.37025/atlmfc/src/mfc"
 	"${DX7_INC_DIR}")
-if(EXISTS "${DX_SDK_DIR}/lib/x86/ddraw.lib" AND EXISTS "${DX_SDK_DIR}/lib/x86/dxguid.lib")
-	set(DEdit_DX_LIBS
-		"${DX_SDK_DIR}/lib/x86/ddraw.lib"
-		"${DX_SDK_DIR}/lib/x86/dxguid.lib")
-else()
-	set(DEdit_DX_LIBS ddraw dxguid)
-endif()
-
 target_link_libraries(DEdit
 	Lib_Tools_Model
 	Lib_Tools_LTA
@@ -315,7 +307,7 @@ target_link_libraries(DEdit
 	Lib_ZLib
 	"${LT_ROOT}/libs/dtxmgr/s3tc.lib"
 	"${LT_ROOT}/sdk/lib/TdGuard.lib"
-	${DEdit_DX_LIBS}
+	d3d9
 	winmm
 	ws2_32
 	vfw32
