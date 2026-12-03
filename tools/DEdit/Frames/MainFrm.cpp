@@ -671,6 +671,18 @@ static TCHAR szToolTips[] = _T( "ToolTips" );
 static TCHAR szUndoPreferences[] = _T("Undo Preferences");
 static TCHAR szUndoPreferencesFormat[] = _T("%d %d %d %d");
 
+// Validates that a window placement rectangle is on a real display and large enough to use.
+static BOOL IsValidMainWindowRect(const RECT& rc)
+{
+	if( (rc.left <= -30000) || (rc.top <= -30000) )
+		return FALSE;
+	if( (rc.right - rc.left) < 320 || (rc.bottom - rc.top) < 240 )
+		return FALSE;
+
+	RECT rcCopy = rc;
+	return (::MonitorFromRect(&rcCopy, MONITOR_DEFAULTTONULL) != NULL);
+}
+
 //-----------------------------------------------------------------------------
 //
 //  CMainFrame::RestoreRegistryInfo()
@@ -702,6 +714,21 @@ void CMainFrame::RestoreRegistryInfo()
 			if( nRead == 10 )
 			{
 				wp.length = sizeof wp;
+
+				// Never restore an off-screen/minimized sentinel rect (e.g. -32000,-32000) or collapsed frame.
+				if( !IsValidMainWindowRect(wp.rcNormalPosition) )
+				{
+					RECT rcWork = { 0, 0, 1024, 768 };
+					::SystemParametersInfo(SPI_GETWORKAREA, 0, &rcWork, 0);
+					wp.rcNormalPosition = rcWork;
+					wp.flags = 0;
+					wp.showCmd = SW_SHOWMAXIMIZED;
+				}
+				else if( (wp.showCmd == SW_SHOWMINIMIZED) || (wp.showCmd == SW_MINIMIZE) || (wp.showCmd == SW_HIDE) )
+				{
+					wp.showCmd = (wp.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+				}
+
 				GetMainFrame( )->SetWindowPlacement( &wp );
 			}
 		}
@@ -765,14 +792,22 @@ void CMainFrame::SaveRegistryInfo()
 			wp.flags = 0;
 			if( GetMainFrame( )->IsZoomed( ))
 				wp.flags |= WPF_RESTORETOMAXIMIZED;
-			// and write it to the .INI file
-			wsprintf(keyVal, szWindowFormat,
-				wp.flags, wp.showCmd,
-				wp.ptMinPosition.x, wp.ptMinPosition.y,
-				wp.ptMaxPosition.x, wp.ptMaxPosition.y,
-				wp.rcNormalPosition.left, wp.rcNormalPosition.top,
-				wp.rcNormalPosition.right, wp.rcNormalPosition.bottom);
+
+			// Never persist SW_SHOWMINIMIZED or degenerate/off-screen coordinates.
+			if( (wp.showCmd == SW_SHOWMINIMIZED) || (wp.showCmd == SW_MINIMIZE) || (wp.showCmd == SW_HIDE) )
+				wp.showCmd = (wp.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+
+			if( IsValidMainWindowRect(wp.rcNormalPosition) )
+			{
+				// and write it to the .INI file
+				wsprintf(keyVal, szWindowFormat,
+					wp.flags, wp.showCmd,
+					wp.ptMinPosition.x, wp.ptMinPosition.y,
+					wp.ptMaxPosition.x, wp.ptMaxPosition.y,
+					wp.rcNormalPosition.left, wp.rcNormalPosition.top,
+					wp.rcNormalPosition.right, wp.rcNormalPosition.bottom);
 				regMgr.Set( szMainWindow, keyVal);
+			}
 		}
 
 		// Save tooltips flag...

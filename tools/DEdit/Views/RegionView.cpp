@@ -50,6 +50,7 @@
 #include "camerafovdlg.h"
 #include "polylightmap.h"
 #include "optionsmisc.h"
+#include "optionscontrols.h"
 
 
 #ifdef _DEBUG
@@ -106,6 +107,15 @@ CRegionView::CRegionView()
 
 	m_bMouseOver				= FALSE;
 
+	m_bFreeLook					= FALSE;
+	m_nFreeLookHideCount		= 0;
+	m_ptFreeLookRestore			= CPoint(0, 0);
+	m_ptFreeLookAnchor			= CPoint(0, 0);
+	m_dwLastFreeCamTime			= 0;
+	m_bAteAltArrow				= FALSE;
+	m_bPendingShiftToggle		= FALSE;
+	m_bShiftUsedAsModifier		= FALSE;
+
 	InitTracker();
 }
 
@@ -136,6 +146,7 @@ BEGIN_MESSAGE_MAP(CRegionView, CView)
 	ON_WM_KEYUP()
 	ON_WM_KILLFOCUS()
 	ON_WM_SETFOCUS()
+	ON_WM_CAPTURECHANGED()
 	ON_MESSAGE(WM_MOUSELEAVE, OnMouseLeave)
 	ON_MESSAGE(WM_MOUSEHOVER, OnMouseHover)
 	ON_COMMAND(ID_SHRINK_GRID_SPACING, OnShrinkGridSpacing)
@@ -382,6 +393,7 @@ BOOL CRegionView::AreAnyPoliesSelected()
 BOOL CRegionView::OnIdle( LONG lCount )
 {
 	BOOL bTrackerBusy;
+	BOOL bFreeCamUpdated = FALSE;
 
 	BEGIN_MEMORYEXCEPTION()
 	{
@@ -392,6 +404,20 @@ BOOL CRegionView::OnIdle( LONG lCount )
 
 		if( !m_bInFocus || !m_pRegion )
 			return TRUE;
+
+		if( m_bFreeLook && IsParallelViewType() )
+			SetFreeLook( FALSE );
+
+		bFreeCamUpdated = UpdateFreeCamera();
+
+		if( m_bFreeLook )
+		{
+			// Allow wheel trackers while in CapsLock-style Free-Look, but skip cursor hover selection.
+			bTrackerBusy = m_cTrackerMgr.ProcessEvent(CUIEvent(UIEVENT_NONE));
+			m_LastMousePos = GetCurMousePos();
+			UpdateStatusBar();
+			return bTrackerBusy || bFreeCamUpdated;
+		}
 
 		bTrackerBusy = m_cTrackerMgr.ProcessEvent(CUIEvent(UIEVENT_NONE));
 		// Update the immediate selection information  (Note : This should be moved into a tracker...)
@@ -417,7 +443,7 @@ BOOL CRegionView::OnIdle( LONG lCount )
 	}
 	END_MEMORYEXCEPTION()
 
-	return bTrackerBusy;
+	return bTrackerBusy || bFreeCamUpdated;
 }
 
 
@@ -571,6 +597,8 @@ BOOL CRegionView::OnEraseBkgnd(CDC* pDC)
 
 void CRegionView::OnDestroy() 
 {
+	SetFreeLook( FALSE );
+
 	CView::OnDestroy();
 	
 	KillTimer( m_TimerID );
@@ -585,6 +613,12 @@ void CRegionView::OnDestroy()
 //--------------------------------------------------------------------------------------
 void CRegionView::OnLButtonDown( UINT nFlags, CPoint point ) 
 {
+	if( m_bPendingShiftToggle )
+		m_bShiftUsedAsModifier = TRUE;
+
+	if( m_bFreeLook )
+		return;
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		//SetCapture();
@@ -598,6 +632,9 @@ void CRegionView::OnLButtonDown( UINT nFlags, CPoint point )
 
 BOOL CRegionView::OnMouseWheel( UINT nFlags, short zDelta, CPoint point )
 {
+	if( m_bPendingShiftToggle )
+		m_bShiftUsedAsModifier = TRUE;
+
 	// convert screen coordinates to window coordinates:
 	CRect rect;
 	GetWindowRect( &rect );
@@ -609,6 +646,12 @@ BOOL CRegionView::OnMouseWheel( UINT nFlags, short zDelta, CPoint point )
 
 void CRegionView::OnMButtonDown( UINT nFlags, CPoint point ) 
 {
+	if( m_bPendingShiftToggle )
+		m_bShiftUsedAsModifier = TRUE;
+
+	if( m_bFreeLook )
+		return;
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		m_cTrackerMgr.ProcessEvent(CUIMouseEvent(UIEVENT_MOUSEDOWN, UI_MOUSEMIDDLE, point));
@@ -621,6 +664,9 @@ void CRegionView::OnMButtonDown( UINT nFlags, CPoint point )
 
 void CRegionView::OnMButtonUp(UINT nFlags, CPoint point) 
 {
+	if( m_bFreeLook )
+		return;
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		BOOL		bDraw = FALSE;
@@ -641,6 +687,12 @@ void CRegionView::OnMButtonUp(UINT nFlags, CPoint point)
 
 void CRegionView::OnMouseMove(UINT nFlags, CPoint point) 
 {
+	if( m_bFreeLook )
+	{
+		m_MousePoint = point;
+		return;
+	}
+
 	CRegionDoc *pDoc;
 	CRegionView *pRegionView;
 	POSITION pos;
@@ -677,6 +729,9 @@ void CRegionView::OnMouseMove(UINT nFlags, CPoint point)
 
 void CRegionView::OnLButtonUp(UINT nFlags, CPoint point) 
 {
+	if( m_bFreeLook )
+		return;
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		BOOL		bDraw = FALSE;
@@ -697,6 +752,15 @@ void CRegionView::OnLButtonUp(UINT nFlags, CPoint point)
 
 void CRegionView::OnRButtonDown(UINT nFlags, CPoint point) 
 {
+	if( m_bPendingShiftToggle )
+		m_bShiftUsedAsModifier = TRUE;
+
+	if( m_bFreeLook )
+	{
+		m_bDoMenu = FALSE;
+		return;
+	}
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		m_bDoMenu = !m_cTrackerMgr.ProcessEvent(CUIMouseEvent(UIEVENT_MOUSEDOWN, UI_MOUSERIGHT, point));
@@ -710,6 +774,12 @@ void CRegionView::OnRButtonDown(UINT nFlags, CPoint point)
 
 void CRegionView::OnRButtonUp(UINT nFlags, CPoint point) 
 {
+	if( m_bFreeLook )
+	{
+		m_bDoMenu = FALSE;
+		return;
+	}
+
 	BEGIN_MEMORYEXCEPTION()
 	{
 		BOOL		bDraw = FALSE;
@@ -731,9 +801,29 @@ void CRegionView::OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
 {
 	if( m_bInFocus )
 	{
+		const BOOL bFirstPress = (nFlags & (1 << 14)) == 0;
+		if( !IsParallelViewType() )
+		{
+			if( (nChar == VK_ESCAPE) && bFirstPress && m_bFreeLook )
+			{
+				m_bPendingShiftToggle = FALSE;
+				m_bShiftUsedAsModifier = FALSE;
+				SetFreeLook(FALSE);
+				return;
+			}
+			if( (nChar == VK_SHIFT) && bFirstPress &&
+			    ((::GetKeyState(VK_CONTROL) & 0x8000) == 0) &&
+			    ((::GetKeyState(VK_MENU) & 0x8000) == 0) )
+			{
+				// Toggle on release only if Shift wasn't combined with a click, wheel, or shortcut.
+				m_bPendingShiftToggle = TRUE;
+				m_bShiftUsedAsModifier = FALSE;
+			}
+		}
+
 		BEGIN_MEMORYEXCEPTION()
 		{
-			m_cTrackerMgr.ProcessEvent(CUIKeyEvent(UIEVENT_KEYDOWN, nChar, (nFlags & (1 << 14)) == 0));
+			m_cTrackerMgr.ProcessEvent(CUIKeyEvent(UIEVENT_KEYDOWN, nChar, bFirstPress));
 		}
 		END_MEMORYEXCEPTION()
 	}
@@ -748,6 +838,18 @@ void CRegionView::OnKeyUp(UINT nChar, UINT nRepCnt, UINT nFlags)
 		m_cTrackerMgr.ProcessEvent(CUIKeyEvent(UIEVENT_KEYUP, nChar));
 	}
 	END_MEMORYEXCEPTION()
+
+	if( nChar == VK_SHIFT )
+	{
+		const BOOL bToggleFreeLook = m_bPendingShiftToggle && !m_bShiftUsedAsModifier &&
+		                             m_bInFocus && !IsParallelViewType() &&
+		                             ((::GetKeyState(VK_CONTROL) & 0x8000) == 0) &&
+		                             ((::GetKeyState(VK_MENU) & 0x8000) == 0);
+		m_bPendingShiftToggle = FALSE;
+		m_bShiftUsedAsModifier = FALSE;
+		if( bToggleFreeLook )
+			SetFreeLook(!m_bFreeLook);
+	}
 	
 	CView::OnKeyUp(nChar, nRepCnt, nFlags);
 }
@@ -858,6 +960,10 @@ void CRegionView::OnStartPreprocessor()
 void CRegionView::OnKillFocus(CWnd* pNewWnd) 
 {
 	m_bInFocus = FALSE;
+	m_bAteAltArrow = FALSE;
+	m_bPendingShiftToggle = FALSE;
+	m_bShiftUsedAsModifier = FALSE;
+	SetFreeLook(FALSE);
 
 	// Get rid of the focus rectangle 
 	// (Note : Can't DrawRect here because focus changes before the window is completely created)
@@ -892,6 +998,238 @@ void CRegionView::OnSetFocus(CWnd* pOldWnd)
 
 	CView::OnSetFocus(pOldWnd);
 
+}
+
+// Safely releases CapsLock-style Free-Look if external UI steals mouse capture.
+void CRegionView::OnCaptureChanged(CWnd* pWnd)
+{
+	if( m_bFreeLook && (pWnd != this) )
+	{
+		SetFreeLook(FALSE);
+	}
+
+	CView::OnCaptureChanged(pWnd);
+}
+
+// Rotates a perspective navigator around world +Y (yaw) and local Right (pitch) with zero roll.
+static void RotateFreeCamera(CNavigator* pNav, float fYawAngle, float fPitchAngle)
+{
+	if( fYawAngle != 0.0f )
+	{
+		LTMatrix matYaw;
+		matYaw.SetupRot(LTVector(0.0f, 1.0f, 0.0f), fYawAngle);
+		matYaw.Apply(pNav->Forward());
+		matYaw.Apply(pNav->Right());
+		matYaw.Apply(pNav->Up());
+	}
+
+	if( fPitchAngle != 0.0f )
+	{
+		const CVector vOldForward = pNav->Forward();
+		const CVector vOldUp = pNav->Up();
+		pNav->ORotX(fPitchAngle);
+		// Prevent pitching over +/- 90 degrees where Up() flips and inverts mouse look.
+		if( pNav->Up().y < 0.05f )
+		{
+			pNav->Forward() = vOldForward;
+			pNav->Up() = vOldUp;
+		}
+	}
+
+	pNav->Right().y = 0.0f;
+	if( pNav->Right().MagSqr() < 1e-6f )
+		pNav->Right().Init(1.0f, 0.0f, 0.0f);
+	pNav->Right().Norm();
+
+	pNav->MakeUp();
+	pNav->Up().Norm();
+
+	pNav->MakeForward();
+	pNav->Forward().Norm();
+}
+
+void CRegionView::SetFreeLook(BOOL bEnable)
+{
+	if( bEnable )
+	{
+		if( IsParallelViewType() || !m_bInFocus || !::IsWindow(m_hWnd) || !IsWindowVisible() )
+			return;
+		if( m_bFreeLook )
+			return;
+
+		// Only cancel active selection/nav drags; preserve DrawPoly so users can look while plotting vertices.
+		CUITracker* pActive = m_cTrackerMgr.GetActiveTracker();
+		if( pActive && pActive->GetName().CompareNoCase(UIE_DRAW_POLY) != 0 )
+			m_cTrackerMgr.Cancel();
+
+		CRect rcClient;
+		GetClientRect(&rcClient);
+		if( rcClient.Width() <= 0 || rcClient.Height() <= 0 )
+			return;
+
+		::GetCursorPos(&m_ptFreeLookRestore);
+
+		CPoint ptCenterScreen = rcClient.CenterPoint();
+		ClientToScreen(&ptCenterScreen);
+		::SetCursorPos(ptCenterScreen.x, ptCenterScreen.y);
+		if( !::GetCursorPos(&m_ptFreeLookAnchor) )
+			m_ptFreeLookAnchor = ptCenterScreen;
+
+		m_bFreeLook = TRUE;
+		SetCapture();
+
+		// Track ShowCursor hide calls 1:1 so cursor visibility refcount never drifts.
+		while( ::ShowCursor(FALSE) >= 0 )
+		{
+			++m_nFreeLookHideCount;
+		}
+		++m_nFreeLookHideCount;
+
+		m_dwLastFreeCamTime = ::timeGetTime();
+		m_LastMousePos = GetCurMousePos();
+		UpdateStatusBar();
+		return;
+	}
+
+	if( !m_bFreeLook && (m_nFreeLookHideCount == 0) )
+		return;
+
+	// Clear m_bFreeLook before ReleaseCapture so WM_CAPTURECHANGED will not re-enter.
+	m_bFreeLook = FALSE;
+
+	while( m_nFreeLookHideCount > 0 )
+	{
+		::ShowCursor(TRUE);
+		--m_nFreeLookHideCount;
+	}
+
+	if( ::IsWindow(m_hWnd) )
+	{
+		if( ::GetCapture() == m_hWnd )
+			::ReleaseCapture();
+
+		CRect rcClient;
+		GetClientRect(&rcClient);
+		if( rcClient.Width() > 0 && rcClient.Height() > 0 )
+		{
+			CRect rcScreen = rcClient;
+			ClientToScreen(&rcScreen);
+			rcScreen.DeflateRect(2, 2);
+
+			CPoint ptRestore = m_ptFreeLookRestore;
+			if( !rcScreen.PtInRect(ptRestore) )
+				ptRestore = rcScreen.CenterPoint();
+			::SetCursorPos(ptRestore.x, ptRestore.y);
+		}
+		m_LastMousePos = GetCurMousePos();
+	}
+
+	UpdateStatusBar();
+}
+
+BOOL CRegionView::UpdateFreeCamera()
+{
+	if( !m_bInFocus || IsParallelViewType() || (::GetFocus() != m_hWnd) || (::GetActiveWindow() == NULL) )
+	{
+		if( m_bFreeLook )
+			SetFreeLook(FALSE);
+		m_dwLastFreeCamTime = 0;
+		return FALSE;
+	}
+
+	const DWORD dwNow = ::timeGetTime();
+	float fDeltaSec = 0.0f;
+	if( m_dwLastFreeCamTime == 0 )
+	{
+		m_dwLastFreeCamTime = dwNow;
+	}
+	else
+	{
+		const DWORD dwDeltaMs = dwNow - m_dwLastFreeCamTime;
+		if( dwDeltaMs > 0 )
+		{
+			m_dwLastFreeCamTime = dwNow;
+			fDeltaSec = (float)dwDeltaMs * 0.001f;
+			if( fDeltaSec > 0.05f )
+				fDeltaSec = 0.05f;
+		}
+	}
+
+	CNavigator* pNav = &Nav();
+	BOOL bChanged = FALSE;
+
+	// 1) Shift-tap Free-Look mouse rotation.
+	if( m_bFreeLook )
+	{
+		CRect rcClient;
+		GetClientRect(&rcClient);
+		if( rcClient.Width() > 0 && rcClient.Height() > 0 )
+		{
+			CPoint ptCenterScreen = rcClient.CenterPoint();
+			ClientToScreen(&ptCenterScreen);
+
+			CPoint ptCurScreen;
+			if( ::GetCursorPos(&ptCurScreen) )
+			{
+				const int nDeltaX = ptCurScreen.x - m_ptFreeLookAnchor.x;
+				const int nDeltaY = ptCurScreen.y - m_ptFreeLookAnchor.y;
+				if( (nDeltaX != 0) || (nDeltaY != 0) )
+				{
+					::SetCursorPos(ptCenterScreen.x, ptCenterScreen.y);
+					if( !::GetCursorPos(&m_ptFreeLookAnchor) )
+						m_ptFreeLookAnchor = ptCenterScreen;
+
+					float fPitchAngle = (float)nDeltaY * 0.005f;
+					const float fYawAngle = (float)nDeltaX * 0.005f;
+					if( GetApp()->GetOptions().GetControlsOptions()->IsInvertMouseY() )
+						fPitchAngle = -fPitchAngle;
+
+					RotateFreeCamera(pNav, fYawAngle, fPitchAngle);
+					bChanged = TRUE;
+				}
+			}
+		}
+	}
+
+	// 2) Arrow-key Free-Cam translation (active in 3D view regardless of Free-Look toggle).
+	const BOOL bCtrlDown = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+	const BOOL bAltDown = (::GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+	if( !bCtrlDown && !bAltDown && (fDeltaSec > 0.0f) )
+	{
+		float fForward = 0.0f;
+		if( ::GetAsyncKeyState(VK_UP) & 0x8000 )
+			fForward += 1.0f;
+		if( ::GetAsyncKeyState(VK_DOWN) & 0x8000 )
+			fForward -= 1.0f;
+
+		float fRight = 0.0f;
+		if( ::GetAsyncKeyState(VK_RIGHT) & 0x8000 )
+			fRight += 1.0f;
+		if( ::GetAsyncKeyState(VK_LEFT) & 0x8000 )
+			fRight -= 1.0f;
+
+		if( (fForward != 0.0f) || (fRight != 0.0f) )
+		{
+			CVector vMove = (pNav->Forward() * fForward) + (pNav->Right() * fRight);
+			const float fMag = vMove.Mag();
+			if( fMag > 1e-5f )
+			{
+				vMove /= fMag;
+				const float fUnitsPerSec = 2400.0f;
+				pNav->Pos() += vMove * (fUnitsPerSec * fDeltaSec);
+				bChanged = TRUE;
+			}
+		}
+	}
+
+	if( bChanged )
+	{
+		const float fDist = (pNav->m_LookAtDist > 1.0f) ? pNav->m_LookAtDist : 256.0f;
+		pNav->m_LookAt = pNav->Pos() + (pNav->Forward() * fDist);
+		Invalidate(FALSE);
+	}
+
+	return bChanged;
 }
 
 
@@ -1700,6 +2038,9 @@ void CRegionView::OnWorldInfo()
 
 void CRegionView::OnContextMenu(CWnd* pWnd, CPoint point)
 {
+	if( m_bFreeLook )
+		return;
+
 	//don't bring up the context menu if this view does not have focus currently
 	if(GetFocus() != pWnd)
 		return;
@@ -1790,6 +2131,49 @@ void CRegionView::OnContextMenu(CWnd* pWnd, CPoint point)
 
 BOOL CRegionView::PreTranslateMessage(MSG* pMsg)
 {
+	if( m_bInFocus && !IsParallelViewType() )
+	{
+		const BOOL bIsArrow = (pMsg->wParam == VK_UP || pMsg->wParam == VK_DOWN ||
+		                       pMsg->wParam == VK_LEFT || pMsg->wParam == VK_RIGHT);
+
+		if( m_bPendingShiftToggle &&
+		    ((pMsg->message == WM_KEYDOWN) || (pMsg->message == WM_SYSKEYDOWN)) &&
+		    (pMsg->wParam != VK_SHIFT) &&
+		    ((pMsg->lParam & (1 << 30)) == 0) )
+		{
+			const BOOL bCtrlOrAlt = ((::GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
+			                        ((::GetKeyState(VK_MENU) & 0x8000) != 0);
+			if( !bIsArrow || bCtrlOrAlt )
+				m_bShiftUsedAsModifier = TRUE;
+		}
+
+		// Route Alt+Arrow to 3D nudge tracker so plain/Shift arrows remain dedicated to Free-Cam.
+		if( (pMsg->message == WM_SYSKEYDOWN) && bIsArrow && ((::GetKeyState(VK_MENU) & 0x8000) != 0) )
+		{
+			BEGIN_MEMORYEXCEPTION()
+			{
+				m_cTrackerMgr.ProcessEvent(CUIKeyEvent(UIEVENT_KEYDOWN, (DWORD)pMsg->wParam, (pMsg->lParam & (1 << 30)) == 0));
+			}
+			END_MEMORYEXCEPTION()
+			m_bAteAltArrow = TRUE;
+			return TRUE;
+		}
+		if( (pMsg->message == WM_SYSKEYUP) && bIsArrow && m_bAteAltArrow )
+		{
+			BEGIN_MEMORYEXCEPTION()
+			{
+				m_cTrackerMgr.ProcessEvent(CUIKeyEvent(UIEVENT_KEYUP, (DWORD)pMsg->wParam));
+			}
+			END_MEMORYEXCEPTION()
+			return TRUE;
+		}
+		if( (pMsg->message == WM_SYSKEYUP) && (pMsg->wParam == VK_MENU) && m_bAteAltArrow )
+		{
+			m_bAteAltArrow = FALSE;
+			return TRUE;
+		}
+	}
+
 	// CG: This block was added by the Pop-up Menu component
 	{
 		// Shift+F10: show pop-up menu.
@@ -1797,6 +2181,9 @@ BOOL CRegionView::PreTranslateMessage(MSG* pMsg)
 			(pMsg->wParam == VK_F10) && (GetKeyState(VK_SHIFT) & ~1)) != 0) ||	// it's Shift+F10 OR
 			(pMsg->message == WM_CONTEXTMENU))									// Natural keyboard key
 		{
+			if( m_bFreeLook )
+				SetFreeLook(FALSE);
+
 			CRect rect;
 			GetClientRect(rect);
 			ClientToScreen(rect);
@@ -2759,6 +3146,8 @@ void CRegionView::UpdateStatusBar()
 					CVector vDir;
 
 					sViewMode.LoadString( IDS_VIEW_PERSP );
+					if( m_bFreeLook )
+						sViewMode += _T(" [FREE-LOOK]");
 					sCamera.Format( "(%#3.1f,%#3.1f,%#3.1f)@(%1.0f,%1.0f,%1.0f)", 
 						vCamOrient.x, vCamOrient.y, vCamOrient.z, 
 						vCamPos.x, vCamPos.y, vCamPos.z );
@@ -2802,7 +3191,10 @@ void CRegionView::OnActivateView(BOOL bActivate, CView* pActivateView, CView* pD
 void CRegionView::OnActivateFrame(UINT nState, CFrameWnd* pFrameWnd)
 {
 	if (!nState)
+	{
+		SetFreeLook(FALSE);
 		m_cTrackerMgr.Cancel();
+	}
 
 	CView::OnActivateFrame(nState, pFrameWnd);
 }
@@ -5842,6 +6234,14 @@ BOOL CRegionView::OnNudge(CUITracker *pTracker)
 {
 	CRVCallback *pRVCTracker = (CRVCallback *)pTracker;
 
+	const BOOL bCtrlDown = pRVCTracker->GetToggleState(0) || ((::GetKeyState(VK_CONTROL) & 0x8000) != 0);
+	const BOOL bShiftDown = pRVCTracker->GetToggleState(1) || ((::GetKeyState(VK_SHIFT) & 0x8000) != 0);
+	const BOOL bAltDown = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+
+	// In 3D perspective view, bare/Shift arrow keys control Free-Cam movement; use Alt+Arrows for nudging.
+	if( !IsParallelViewType() && !bAltDown && !((GetEditMode() == GEOMETRY_EDITMODE) && bCtrlDown) )
+		return FALSE;
+
 	BOOL bResult = TRUE;
 
 	switch (GetEditMode())
@@ -5850,7 +6250,7 @@ BOOL CRegionView::OnNudge(CUITracker *pTracker)
 		case OBJECT_EDITMODE :
 		{
 			bResult = GetRegion()->m_Selections.GetSize() != 0;
-			float fDistance = (pRVCTracker->GetToggleState(1)) ? 1.0f : (float)m_dwGridSpacing;
+			float fDistance = bShiftDown ? 1.0f : (float)m_dwGridSpacing;
 			switch (pRVCTracker->GetData())
 			{
 				case VK_LEFT:
@@ -5875,7 +6275,7 @@ BOOL CRegionView::OnNudge(CUITracker *pTracker)
 		}
 		case GEOMETRY_EDITMODE :
 		{
-			if (pRVCTracker->GetToggleState(0))
+			if (bCtrlDown)
 			{
 				// Scale the texture
 				switch (pRVCTracker->GetData())
@@ -5899,7 +6299,7 @@ BOOL CRegionView::OnNudge(CUITracker *pTracker)
 			}
 			else
 			{
-				BOOL bGrid = pRVCTracker->GetToggleState(1);
+				BOOL bGrid = bShiftDown;
 				// Move the texture
 				switch (pRVCTracker->GetData())
 				{

@@ -257,6 +257,13 @@
 		// Returns TRUE if it's changed.
 		BOOL						UpdateImmediateSelection();
 
+		// Toggles 3D perspective free-look (mouselook) on/off.
+		void						SetFreeLook(BOOL bEnable);
+		BOOL						IsFreeLook() const { return m_bFreeLook; }
+
+		// Applies continuous 3D free-cam rotation (O-toggle) and arrow-key movement.
+		BOOL						UpdateFreeCamera();
+
 		// Updates the cursor to be a different one if necessary.
 		void						UpdateCursor();
 
@@ -450,6 +457,7 @@
 		afx_msg void OnStartPreprocessor();
 		afx_msg void OnKillFocus(CWnd* pNewWnd);
 		afx_msg void OnSetFocus(CWnd* pOldWnd);
+		afx_msg void OnCaptureChanged(CWnd* pWnd);
 		afx_msg void OnRemoveExtraEdges();
 		afx_msg void OnMapTextureCoords();
 		afx_msg void OnUpdateMapTextureCoords(CCmdUI* pCmdUI);
@@ -713,6 +721,16 @@
 		CReal						m_rSelectDist;
 		
 		CPoint						m_MousePoint;
+
+		// 3D perspective free-cam & Shift-tap toggle mouselook state.
+		BOOL						m_bFreeLook;
+		int							m_nFreeLookHideCount;
+		CPoint						m_ptFreeLookRestore;
+		CPoint						m_ptFreeLookAnchor;
+		DWORD						m_dwLastFreeCamTime;
+		BOOL						m_bAteAltArrow;
+		BOOL						m_bPendingShiftToggle;
+		BOOL						m_bShiftUsedAsModifier;
 	};
 
 	/////////////////////////////////////////////////////////////////////////////

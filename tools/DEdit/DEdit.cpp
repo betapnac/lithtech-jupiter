@@ -292,29 +292,35 @@ BOOL CDEditApp::InitInstance()
 	ProcessSpecialArgs();
 
 
-	// Sanity check on Window Size
-
-	RECT screen, window, final;
-
-	::SystemParametersInfo(SPI_GETWORKAREA, NULL, &screen, NULL);
-
+	// Sanity check on window placement & minimum usable size across monitors.
+	RECT window;
 	m_pMainWnd->GetWindowRect(&window);
 
-	// Clip to window size
+	MONITORINFO mi;
+	mi.cbSize = sizeof(mi);
+	RECT workArea = { 0, 0, 1024, 768 };
+	HMONITOR hMon = ::MonitorFromWindow(m_pMainWnd->GetSafeHwnd(), MONITOR_DEFAULTTONEAREST);
+	if (hMon && ::GetMonitorInfo(hMon, &mi))
+		workArea = mi.rcWork;
+	else
+		::SystemParametersInfo(SPI_GETWORKAREA, NULL, &workArea, NULL);
 
-	screen.top < window.top ? final.top = window.top : final.top = screen.top;
-	screen.left < window.left ? final.left = window.left : final.left = screen.left;
-	screen.right > window.right ? final.right = window.right : final.right = screen.right;
-	screen.bottom > window.bottom ? final.bottom = window.bottom : final.bottom = screen.bottom;
+	RECT intersectRect;
+	const BOOL bHasVisibleOverlap = ::IntersectRect(&intersectRect, &window, &workArea) &&
+	                                ((intersectRect.right - intersectRect.left) >= 100) &&
+	                                ((intersectRect.bottom - intersectRect.top) >= 80);
+	const BOOL bTooSmall = ((window.right - window.left) < 400) || ((window.bottom - window.top) < 300);
 
-	// Check if window is off screen
-
-	if (window.top > screen.bottom)  final.top = screen.top;
-	if (window.left > screen.right)  final.left = screen.left;
-	if (window.right < screen.left)  final.right = screen.right;
-	if (window.bottom < screen.top)  final.bottom = screen.bottom;
-
-	m_pMainWnd->MoveWindow(&final, true);
+	if (m_pMainWnd->IsIconic() || !bHasVisibleOverlap || bTooSmall)
+	{
+		m_pMainWnd->ShowWindow(SW_RESTORE);
+		m_pMainWnd->MoveWindow(&workArea, TRUE);
+		m_pMainWnd->ShowWindow(SW_SHOWMAXIMIZED);
+	}
+	else if (!m_pMainWnd->IsWindowVisible())
+	{
+		m_pMainWnd->ShowWindow(m_pMainWnd->IsZoomed() ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+	}
 
 	//now load up the last saved project
 	if(GetApp()->GetOptions().GetMiscOptions()->IsAutoLoadProj())

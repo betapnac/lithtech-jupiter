@@ -72,6 +72,9 @@ void CRVTrackerNavRotate::WatchEvent(const CUIEvent &cEvent)
 
 BOOL CRVTrackerNavRotate::OnStart()
 {
+	if (!m_pView || !m_pView->IsParallelViewType())
+		return FALSE;
+
 	m_dwIdleDelta = 0;
 
 	return TRUE;
