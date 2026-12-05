@@ -57,20 +57,60 @@ bool CLMPoly::IntersectSeg(const LTVector &vOrigin, const LTVector &vDest, LTVec
 	return true;
 }
 
-void CLMPoly::CopyPoly(const CPrePoly *pPoly, const CPrePoly *pOriginalPoly)
+void CLMPoly::CopyPoly(const CPrePoly *pPoly, const CPrePoly *pOriginalPoly, std::vector<LTVector> *pVertsOut)
 {
 	// Remember where we came from
 	m_pPrePoly = pOriginalPoly;
+	m_aPlanes.clear();
+	m_nFirstVert = 0;
+	m_nNumVerts = 0;
+
+	if (!pPoly || pPoly->NumVerts() == 0)
+	{
+		m_cAABB = LTVector(0.0f, 0.0f, 0.0f);
+		m_cVertBounds = CAABB(LTVector(1e30f, 1e30f, 1e30f), LTVector(-1e30f, -1e30f, -1e30f));
+		m_vCenter = LTVector(0.0f, 0.0f, 0.0f);
+		m_fRadius = 0.0f;
+		return;
+	}
+
+	const uint32 nVerts = pPoly->NumVerts();
+	if (pVertsOut)
+	{
+		m_nFirstVert = static_cast<uint32>(pVertsOut->size());
+		m_nNumVerts = nVerts;
+		pVertsOut->reserve(pVertsOut->size() + nVerts);
+	}
+
+	// Calculate tight transformed vertex bounds and populate flat vertex arena
+	m_cVertBounds = pPoly->Pt(0);
+	for (uint32 i = 0; i < nVerts; ++i)
+	{
+		const LTVector &vPt = pPoly->Pt(i);
+		m_cVertBounds += vPt;
+		if (pVertsOut)
+			pVertsOut->push_back(vPt);
+	}
+
+	m_vCenter = m_cVertBounds.Center();
+	float fMaxRadSqr = 0.0f;
+	for (uint32 i = 0; i < nVerts; ++i)
+	{
+		const float fRadSqr = (pPoly->Pt(i) - m_vCenter).MagSqr();
+		if (fRadSqr > fMaxRadSqr)
+			fMaxRadSqr = fRadSqr;
+	}
+	m_fRadius = sqrtf(fMaxRadSqr);
 
 	// Add the root poly plane
-	m_aPlanes.reserve(pPoly->NumVerts() + 1);
+	m_aPlanes.reserve(nVerts + 1);
 	m_aPlanes.push_back(*(pPoly->GetPlane()));
 
 	// Initialize the previous point variable
-	LTVector vPrevPt = pPoly->Pt(pPoly->NumVerts() - 1);
+	LTVector vPrevPt = pPoly->Pt(nVerts - 1);
 	// Start the AABB
 	m_cAABB = vPrevPt;
-	for (uint nCurPlane = 0; nCurPlane < pPoly->NumVerts(); ++nCurPlane)
+	for (uint nCurPlane = 0; nCurPlane < nVerts; ++nCurPlane)
 	{
 		// Get the next point
 		const LTVector &vNextPt = pPoly->Pt(nCurPlane);
@@ -368,7 +408,7 @@ void CLMPolyTree::AddPoly(const CPrePoly *pPoly, const CPrePoly *pOriginalPoly)
 {
 	// Add it to the poly list
 	m_aPolys.push_back(CLMPoly());
-	m_aPolys.back().CopyPoly(pPoly, pOriginalPoly);
+	m_aPolys.back().CopyPoly(pPoly, pOriginalPoly, &m_aPolyVerts);
 	// Extend the world bounds
 	if (m_aPolys.size() == 1)
 		m_cBounds = m_aPolys.back().GetBounds();
@@ -536,59 +576,431 @@ void CLMPolyTree::BuildNodes()
 	// Split
 	if (sRoot.m_nPolyCount > k_nPolysPerNode)
 		SplitNode(0, m_cBounds);
+
+	ComputeSubtreeBounds();
+}
+
+void CLMPolyTree::ComputeSubtreeBounds()
+{
+	const CAABB cEmptyBox(LTVector(1e30f, 1e30f, 1e30f), LTVector(-1e30f, -1e30f, -1e30f));
+
+	// SplitNode appends child nodes after parents, so iterating backward visits children first.
+	for (size_t nIdx = m_aNodes.size(); nIdx > 0; --nIdx)
+	{
+		SLMPolyTreeNode &sNode = m_aNodes[nIdx - 1];
+		CAABB cBounds = cEmptyBox;
+		bool bHasBounds = false;
+
+		const TPolyList::const_iterator iEnd = m_aPolys.begin() + sNode.m_nFirstPoly + sNode.m_nPolyCount;
+		for (TPolyList::const_iterator iPoly = m_aPolys.begin() + sNode.m_nFirstPoly; iPoly != iEnd; ++iPoly)
+		{
+			const CAABB &cPolyBounds = iPoly->GetVertBounds();
+			if (cPolyBounds.Empty())
+				continue;
+			if (!bHasBounds)
+			{
+				cBounds = cPolyBounds;
+				bHasBounds = true;
+			}
+			else
+			{
+				cBounds += cPolyBounds;
+			}
+		}
+
+		if (sNode.m_nLeftNode != k_InvalidNode)
+		{
+			const CAABB &cLeftBounds = m_aNodes[sNode.m_nLeftNode].m_cSubtreeBounds;
+			if (!cLeftBounds.Empty())
+			{
+				if (!bHasBounds)
+				{
+					cBounds = cLeftBounds;
+					bHasBounds = true;
+				}
+				else
+				{
+					cBounds += cLeftBounds;
+				}
+			}
+
+			const CAABB &cRightBounds = m_aNodes[sNode.m_nLeftNode + 1].m_cSubtreeBounds;
+			if (!cRightBounds.Empty())
+			{
+				if (!bHasBounds)
+				{
+					cBounds = cRightBounds;
+					bHasBounds = true;
+				}
+				else
+				{
+					cBounds += cRightBounds;
+				}
+			}
+		}
+
+		sNode.m_cSubtreeBounds = cBounds;
+	}
 }
 
 void CLMPolyTree::Clear()
 {
-	m_aPolys.clear();
-	m_aNodes.clear();
+	TPolyList().swap(m_aPolys);
+	std::vector<LTVector>().swap(m_aPolyVerts);
+	TNodeList().swap(m_aNodes);
+}
+
+namespace
+{
+	inline float CalcClosestTieEps(float fDistSqr)
+	{
+		const float fScaled = fDistSqr * 1e-6f;
+		return (fScaled > 1e-5f) ? fScaled : 1e-5f;
+	}
+
+	inline float DistPointToAABBSqr(const LTVector &vPt, const CAABB &cAABB)
+	{
+		float fDistSqr = 0.0f;
+		for (uint nAxis = 0; nAxis < 3; ++nAxis)
+		{
+			if (vPt[nAxis] < cAABB.m_vMin[nAxis])
+			{
+				const float fDelta = cAABB.m_vMin[nAxis] - vPt[nAxis];
+				fDistSqr += fDelta * fDelta;
+			}
+			else if (vPt[nAxis] > cAABB.m_vMax[nAxis])
+			{
+				const float fDelta = vPt[nAxis] - cAABB.m_vMax[nAxis];
+				fDistSqr += fDelta * fDelta;
+			}
+		}
+		return fDistSqr;
+	}
+
+	float DistSqrPointToTriangle(
+		const LTVector &vPos, const LTVector &vA, const LTVector &vB, const LTVector &vC,
+		LTVector *pOutClosestPt)
+	{
+		const LTVector vAB = vB - vA;
+		const LTVector vAC = vC - vA;
+		const LTVector vAP = vPos - vA;
+		const float fD1 = vAB.Dot(vAP);
+		const float fD2 = vAC.Dot(vAP);
+		if (fD1 <= 0.0f && fD2 <= 0.0f)
+		{
+			if (pOutClosestPt) *pOutClosestPt = vA;
+			return vAP.MagSqr();
+		}
+
+		const LTVector vBP = vPos - vB;
+		const float fD3 = vAB.Dot(vBP);
+		const float fD4 = vAC.Dot(vBP);
+		if (fD3 >= 0.0f && fD4 <= fD3)
+		{
+			if (pOutClosestPt) *pOutClosestPt = vB;
+			return vBP.MagSqr();
+		}
+
+		const float fVC = fD1 * fD4 - fD3 * fD2;
+		if (fVC <= 0.0f && fD1 >= 0.0f && fD3 <= 0.0f)
+		{
+			const float fDenom = fD1 - fD3;
+			const float fV = (fDenom > 1e-20f) ? (fD1 / fDenom) : 0.0f;
+			const LTVector vPt = vA + vAB * fV;
+			if (pOutClosestPt) *pOutClosestPt = vPt;
+			return (vPos - vPt).MagSqr();
+		}
+
+		const LTVector vCP = vPos - vC;
+		const float fD5 = vAB.Dot(vCP);
+		const float fD6 = vAC.Dot(vCP);
+		if (fD6 >= 0.0f && fD5 <= fD6)
+		{
+			if (pOutClosestPt) *pOutClosestPt = vC;
+			return vCP.MagSqr();
+		}
+
+		const float fVB = fD5 * fD2 - fD1 * fD6;
+		if (fVB <= 0.0f && fD2 >= 0.0f && fD6 <= 0.0f)
+		{
+			const float fDenom = fD2 - fD6;
+			const float fW = (fDenom > 1e-20f) ? (fD2 / fDenom) : 0.0f;
+			const LTVector vPt = vA + vAC * fW;
+			if (pOutClosestPt) *pOutClosestPt = vPt;
+			return (vPos - vPt).MagSqr();
+		}
+
+		const float fVA = fD3 * fD6 - fD5 * fD4;
+		if (fVA <= 0.0f && (fD4 - fD3) >= 0.0f && (fD5 - fD6) >= 0.0f)
+		{
+			const float fT1 = fD4 - fD3;
+			const float fT2 = fD5 - fD6;
+			const float fDenom = fT1 + fT2;
+			const float fW = (fDenom > 1e-20f) ? (fT1 / fDenom) : 0.0f;
+			const LTVector vPt = vB + (vC - vB) * fW;
+			if (pOutClosestPt) *pOutClosestPt = vPt;
+			return (vPos - vPt).MagSqr();
+		}
+
+		const float fSum = fVA + fVB + fVC;
+		if (fSum <= 1e-20f)
+		{
+			const float fAA = vAP.MagSqr();
+			const float fBB = vBP.MagSqr();
+			const float fCC = vCP.MagSqr();
+			LTVector vMinPt = vA;
+			float fMinD2 = fAA;
+			if (fBB < fMinD2)
+			{
+				fMinD2 = fBB;
+				vMinPt = vB;
+			}
+			if (fCC < fMinD2)
+			{
+				fMinD2 = fCC;
+				vMinPt = vC;
+			}
+			if (pOutClosestPt) *pOutClosestPt = vMinPt;
+			return fMinD2;
+		}
+
+		const float fInvSum = 1.0f / fSum;
+		const float fV = fVB * fInvSum;
+		const float fW = fVC * fInvSum;
+		const LTVector vPt = vA + vAB * fV + vAC * fW;
+		if (pOutClosestPt) *pOutClosestPt = vPt;
+		return (vPos - vPt).MagSqr();
+	}
+
+	float DistSqrPointToPoly(
+		const LTVector &vPos, const CLMPoly &cPoly, const std::vector<LTVector> &aVerts,
+		LTVector *pOutClosestPt)
+	{
+		const uint32 nFirst = cPoly.GetFirstVert();
+		const uint32 nCount = cPoly.GetNumVerts();
+		if (nCount >= 3 && (nFirst + nCount) <= aVerts.size())
+		{
+			const LTVector &v0 = aVerts[nFirst];
+			LTVector vBestPt = v0;
+			float fBestDistSqr = DistSqrPointToTriangle(vPos, v0, aVerts[nFirst + 1], aVerts[nFirst + 2], &vBestPt);
+			for (uint32 k = 3; k < nCount; ++k)
+			{
+				LTVector vTriPt = v0;
+				const float fDistSqr = DistSqrPointToTriangle(vPos, v0, aVerts[nFirst + k - 1], aVerts[nFirst + k], &vTriPt);
+				if (fDistSqr < fBestDistSqr)
+				{
+					fBestDistSqr = fDistSqr;
+					vBestPt = vTriPt;
+				}
+			}
+			if (pOutClosestPt) *pOutClosestPt = vBestPt;
+			return fBestDistSqr;
+		}
+		if (nCount == 2 && (nFirst + 2) <= aVerts.size())
+			return DistSqrPointToTriangle(vPos, aVerts[nFirst], aVerts[nFirst + 1], aVerts[nFirst + 1], pOutClosestPt);
+		if (nCount == 1 && (nFirst + 1) <= aVerts.size())
+		{
+			if (pOutClosestPt) *pOutClosestPt = aVerts[nFirst];
+			return (vPos - aVerts[nFirst]).MagSqr();
+		}
+		if (pOutClosestPt) *pOutClosestPt = cPoly.GetCenter();
+		return (vPos - cPoly.GetCenter()).MagSqr();
+	}
+}
+
+bool CLMPolyTree::GetClosestPolyEx(const LTVector &vPos, SClosestPolyHit *pOutHit, float fMaxDistSqr) const
+{
+	if (pOutHit)
+	{
+		pOutHit->m_pPoly = 0;
+		pOutHit->m_vClosestPt = vPos;
+		pOutHit->m_vNormal = LTVector(0.0f, 1.0f, 0.0f);
+		pOutHit->m_fPlaneDist = 0.0f;
+		pOutHit->m_fMinDistSqr = FLT_MAX;
+		pOutHit->m_fReturnDist = FLT_MAX;
+	}
+
+	if (m_aNodes.empty())
+		return false;
+
+	enum { k_nFixedStackSize = 128 };
+	uint aFixedStack[k_nFixedStackSize];
+	uint nFixedSp = 0;
+	std::vector<uint> aOverflowStack;
+
+	auto PushNode = [&](uint nNodeIdx) {
+		if (nFixedSp < k_nFixedStackSize)
+			aFixedStack[nFixedSp++] = nNodeIdx;
+		else
+			aOverflowStack.push_back(nNodeIdx);
+	};
+
+	auto PopNode = [&](uint &nOutIdx) -> bool {
+		if (!aOverflowStack.empty())
+		{
+			nOutIdx = aOverflowStack.back();
+			aOverflowStack.pop_back();
+			return true;
+		}
+		if (nFixedSp > 0)
+		{
+			nOutIdx = aFixedStack[--nFixedSp];
+			return true;
+		}
+		return false;
+	};
+
+	if (!m_aNodes.front().m_cSubtreeBounds.Empty())
+		PushNode(0);
+
+	const bool bHasMaxBound = (fMaxDistSqr < FLT_MAX * 0.5f);
+	const float fBoundLimit = bHasMaxBound ? (fMaxDistSqr + CalcClosestTieEps(fMaxDistSqr)) : FLT_MAX;
+
+	bool bFound = false;
+	float fMinDistSqr = FLT_MAX;
+	float fBestTieDist = FLT_MAX;
+	const CLMPoly *pBestPoly = 0;
+	LTVector vBestClosestPt = vPos;
+
+	uint nNodeIdx = 0;
+	while (PopNode(nNodeIdx))
+	{
+		const SLMPolyTreeNode &sCurNode = m_aNodes[nNodeIdx];
+		if (sCurNode.m_cSubtreeBounds.Empty())
+			continue;
+
+		const float fPruneLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+		if ((bFound || bHasMaxBound) && DistPointToAABBSqr(vPos, sCurNode.m_cSubtreeBounds) > fPruneLimit)
+			continue;
+
+		// Check polygons stored on this node
+		TPolyList::const_iterator iCurPoly = m_aPolys.begin() + sCurNode.m_nFirstPoly;
+		TPolyList::const_iterator iEndPoly = iCurPoly + sCurNode.m_nPolyCount;
+		for (; iCurPoly != iEndPoly; ++iCurPoly)
+		{
+			const float fPolyPruneLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+			const CAABB &cVertBounds = iCurPoly->GetVertBounds();
+			if ((bFound || bHasMaxBound) && !cVertBounds.Empty() && DistPointToAABBSqr(vPos, cVertBounds) > fPolyPruneLimit)
+				continue;
+
+			const float fCenterDist = (vPos - iCurPoly->GetCenter()).Mag();
+			const float fRadius = iCurPoly->GetRadius();
+			const float fSphereLower = fCenterDist - fRadius;
+			if ((bFound || bHasMaxBound) && fSphereLower > 0.0f && (fSphereLower * fSphereLower) > fPolyPruneLimit)
+				continue;
+
+			LTVector vPolyPt;
+			const float fPolyDistSqr = DistSqrPointToPoly(vPos, *iCurPoly, m_aPolyVerts, &vPolyPt);
+			if (!bFound && bHasMaxBound && fPolyDistSqr > fBoundLimit)
+				continue;
+			const float fTieDist = fCenterDist + fRadius;
+
+			if (!bFound)
+			{
+				bFound = true;
+				fMinDistSqr = fPolyDistSqr;
+				fBestTieDist = fTieDist;
+				pBestPoly = &(*iCurPoly);
+				vBestClosestPt = vPolyPt;
+			}
+			else
+			{
+				const float fTieEps = CalcClosestTieEps(fMinDistSqr);
+				if (fPolyDistSqr + fTieEps < fMinDistSqr)
+				{
+					fMinDistSqr = fPolyDistSqr;
+					fBestTieDist = fTieDist;
+					pBestPoly = &(*iCurPoly);
+					vBestClosestPt = vPolyPt;
+				}
+				else if (fPolyDistSqr <= fMinDistSqr + fTieEps)
+				{
+					if (fPolyDistSqr < fMinDistSqr)
+						fMinDistSqr = fPolyDistSqr;
+					if (fTieDist < fBestTieDist)
+					{
+						fBestTieDist = fTieDist;
+						pBestPoly = &(*iCurPoly);
+						vBestClosestPt = vPolyPt;
+					}
+				}
+			}
+		}
+
+		if (sCurNode.m_nLeftNode == k_InvalidNode)
+			continue;
+
+		const uint nLeft = sCurNode.m_nLeftNode;
+		const uint nRight = sCurNode.m_nLeftNode + 1;
+		const bool bLeftEmpty = m_aNodes[nLeft].m_cSubtreeBounds.Empty();
+		const bool bRightEmpty = m_aNodes[nRight].m_cSubtreeBounds.Empty();
+		const float fLeftLB = bLeftEmpty ? FLT_MAX : DistPointToAABBSqr(vPos, m_aNodes[nLeft].m_cSubtreeBounds);
+		const float fRightLB = bRightEmpty ? FLT_MAX : DistPointToAABBSqr(vPos, m_aNodes[nRight].m_cSubtreeBounds);
+
+		const float fChildLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+		const bool bVisitLeft = !bLeftEmpty && ((!bFound && !bHasMaxBound) || fLeftLB <= fChildLimit);
+		const bool bVisitRight = !bRightEmpty && ((!bFound && !bHasMaxBound) || fRightLB <= fChildLimit);
+
+		// Push farther child first so the closer child is popped next
+		if (bVisitLeft && bVisitRight)
+		{
+			if (fLeftLB <= fRightLB)
+			{
+				PushNode(nRight);
+				PushNode(nLeft);
+			}
+			else
+			{
+				PushNode(nLeft);
+				PushNode(nRight);
+			}
+		}
+		else if (bVisitLeft)
+		{
+			PushNode(nLeft);
+		}
+		else if (bVisitRight)
+		{
+			PushNode(nRight);
+		}
+	}
+
+	if (!bFound || !pBestPoly || (bHasMaxBound && fMinDistSqr > fMaxDistSqr))
+		return false;
+
+	if (pOutHit)
+	{
+		pOutHit->m_pPoly = pBestPoly->GetPrePoly();
+		pOutHit->m_vClosestPt = vBestClosestPt;
+		if (pBestPoly->HasPlane())
+		{
+			const LTPlane &cPlane = pBestPoly->GetPlane();
+			pOutHit->m_vNormal = cPlane.m_Normal;
+			pOutHit->m_fPlaneDist = cPlane.m_Dist;
+		}
+		else
+		{
+			pOutHit->m_vNormal = LTVector(0.0f, 1.0f, 0.0f);
+			pOutHit->m_fPlaneDist = 0.0f;
+		}
+		pOutHit->m_fMinDistSqr = fMinDistSqr;
+		pOutHit->m_fReturnDist = fBestTieDist;
+	}
+
+	return true;
 }
 
 float CLMPolyTree::GetClosestPoly(const LTVector &vPos, const CPrePoly **pPoly) const
 {
-	*pPoly = 0;
-	float fClosest = FLT_MAX;
+	if (pPoly)
+		*pPoly = 0;
 
-	CAABB cNodeBounds = m_cBounds;
-	if (!cNodeBounds.Intersects(vPos))
-		return fClosest;
+	SClosestPolyHit cHit;
+	if (!GetClosestPolyEx(vPos, &cHit))
+		return FLT_MAX;
 
-	const SLMPolyTreeNode *pCurNode = &m_aNodes.front();
-	for(;;)
-	{
-		// Check the triangles in this node
-		TPolyList::const_iterator iCurPoly = m_aPolys.begin() + pCurNode->m_nFirstPoly;
-		TPolyList::const_iterator iEndPoly = iCurPoly + pCurNode->m_nPolyCount;
-		for (; iCurPoly != iEndPoly; ++iCurPoly)
-		{
-			const CPrePoly *pPrePoly = iCurPoly->GetPrePoly();
-			float fPolyDist = (vPos - pPrePoly->GetCenter()).Mag() + pPrePoly->GetRadius();
-			if (fPolyDist < fClosest)
-			{
-				fClosest = fPolyDist;
-				*pPoly = pPrePoly;
-			}
-		}
+	if (pPoly)
+		*pPoly = cHit.m_pPoly;
 
-		// If we're at a leaf, we're done
-		if (pCurNode->m_nLeftNode == k_InvalidNode)
-			break;
-
-		// Figure out which way to go down the tree
-		CAABB cLeftBounds, cRightBounds;
-		SplitAABB(cNodeBounds, &cLeftBounds, &cRightBounds);
-		if (cLeftBounds.Intersects(vPos))
-		{
-			cNodeBounds = cLeftBounds;
-			pCurNode = (&(*(m_aNodes.begin()))) + pCurNode->m_nLeftNode;
-		}
-		else
-		{
-			cNodeBounds = cRightBounds;
-			pCurNode = (&(*(m_aNodes.begin()))) + (pCurNode->m_nLeftNode + 1);
-		}
-	}
-
-	// Return our result
-	return fClosest;
+	return cHit.m_fReturnDist;
 }

@@ -16,6 +16,7 @@
 #include "prelightmap.h"
 #include "lightmap_compress.h"
 #include "lightmapdefs.h"
+#include <vector>
 
 
 
@@ -34,11 +35,14 @@ void CPreLightMap::Term()
 
 bool CPreLightMap::AllBlack()
 {
-	LM_DATA tempData[LIGHTMAP_MAX_TOTAL_PIXELS * 3];
-	if(!Decompress(tempData))
+	if(m_Width == 0 || m_Height == 0 || m_Width > LIGHTMAP_MAX_PIXELS_I || m_Height > LIGHTMAP_MAX_PIXELS_I || m_Data.GetSize() == 0)
+		return true;
+
+	std::vector<LM_DATA> tempData(LIGHTMAP_MAX_TOTAL_PIXELS * 3);
+	if(!Decompress(&tempData[0]))
 		return false;
 
-	LM_DATA *pBytes = tempData;
+	LM_DATA *pBytes = &tempData[0];
 	LM_DATA *pEnd	= pBytes + m_Width * m_Height * 3;
 
 	for(;pBytes != pEnd; pBytes++)
@@ -53,18 +57,21 @@ bool CPreLightMap::AllBlack()
 
 bool CPreLightMap::Compress(uint32 width, uint32 height, LM_DATA *pData)
 {
-	BYTE compressedData[LIGHTMAP_MAX_DATA_SIZE];
-	uint32 dataLen;
-
 	Term();
 
-	if(!CompressLMData(pData, width, height, compressedData, dataLen))
+	if(!pData || width == 0 || height == 0 || width > LIGHTMAP_MAX_PIXELS_I || height > LIGHTMAP_MAX_PIXELS_I)
+		return false;
+
+	std::vector<BYTE> compressedData(LIGHTMAP_MAX_DATA_SIZE);
+	uint32 dataLen;
+
+	if(!CompressLMData(pData, width, height, &compressedData[0], dataLen))
 		return false;
 
 	if(!m_Data.SetSize(dataLen))
 		return false;
 
-	memcpy(m_Data.GetArray(), compressedData, dataLen);
+	memcpy(m_Data.GetArray(), &compressedData[0], dataLen);
 	m_Width = width;
 	m_Height = height;
 

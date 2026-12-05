@@ -41,12 +41,30 @@ private:
 LGSubLightmap::LGSubLightmap(const CPreLightMap *pLightmap, const RECT &rArea, const CPreLightMap *pPageLightmap) :
 	m_rArea(rArea)
 {
-	// First off, decompress the lightmap
-	LM_DATA aDecompBuffer[LIGHTMAP_MAX_DATA_SIZE];
-	pLightmap->Decompress(aDecompBuffer);
+	if (!pLightmap || !pPageLightmap ||
+		pLightmap->m_Width == 0 || pLightmap->m_Height == 0 ||
+		pLightmap->m_Width > LIGHTMAP_MAX_PIXELS_I || pLightmap->m_Height > LIGHTMAP_MAX_PIXELS_I ||
+		m_rArea.left < 0 || m_rArea.top < 0 ||
+		(m_rArea.right - m_rArea.left) != (LONG)pLightmap->m_Width ||
+		(m_rArea.bottom - m_rArea.top) != (LONG)pLightmap->m_Height ||
+		(uint32)m_rArea.right > pPageLightmap->m_Width ||
+		(uint32)m_rArea.bottom > pPageLightmap->m_Height)
+	{
+		ASSERT(!"Invalid sub-lightmap dimensions");
+		m_rArea.right = m_rArea.left;
+		m_rArea.bottom = m_rArea.top;
+		return;
+	}
 
-	ASSERT((uint32)(m_rArea.right - m_rArea.left) == pLightmap->m_Width);
-	ASSERT((uint32)(m_rArea.bottom - m_rArea.top) == pLightmap->m_Height);
+	// First off, decompress the lightmap
+	std::vector<LM_DATA> aDecompBuffer(LIGHTMAP_MAX_TOTAL_PIXELS * 3, 0);
+	if (!pLightmap->Decompress(&aDecompBuffer[0]))
+	{
+		ASSERT(!"Failed to decompress lightgroup sub-lightmap");
+		m_rArea.right = m_rArea.left;
+		m_rArea.bottom = m_rArea.top;
+		return;
+	}
 
 	// Now convert it into a buffer large enough to handle the expanded edges
 	// Note that converting just involves stripping off the G & B channels, since
@@ -56,7 +74,7 @@ LGSubLightmap::LGSubLightmap(const CPreLightMap *pLightmap, const RECT &rArea, c
 	aTempBuffer.resize(nTempStride * (pLightmap->m_Height + 2));
 
 	TDataList::iterator iTempOut = aTempBuffer.begin() + (nTempStride + 1);
-	LM_DATA *pDecompIn = aDecompBuffer;
+	LM_DATA *pDecompIn = &aDecompBuffer[0];
 	for (uint32 nTempY = 0; nTempY < pLightmap->m_Height; ++nTempY)
 	{
 		for (uint32 nTempX = 0; nTempX < pLightmap->m_Width; ++nTempX, ++iTempOut, pDecompIn += 3)
@@ -177,8 +195,8 @@ bool LGSubLightmap::Write(CAbstractIO &cFile)
 		uint8 nRunCount;
 		TDataList::const_iterator iEndOfRun;
 		CountDataRun(iCurData, m_aData.end(), &nRunCount, &iEndOfRun);
-		// Write a duplicate tag, if there were enough duplicates
-		if (nRunCount > 3)
+		// Write a duplicate tag, if there were enough duplicates or an 0xFF escape byte
+		if ((nRunCount > 3) || (*iCurData == 0xFF))
 		{
 			cFile << (uint8)0xFF;
 			cFile << nRunCount;
@@ -188,19 +206,7 @@ bool LGSubLightmap::Write(CAbstractIO &cFile)
 		}
 		else
 		{
-			// Handle the special case of a non-duplicated duplicate tag character
-			if (*iCurData == 0xFF)
-			{
-				cFile << (uint8)0xFF;
-				cFile << (uint8)0;
-				cFile << (uint8)0;
-			}
-			// Just write out the character
-			else
-			{
-				cFile << *iCurData;
-			}
-
+			cFile << *iCurData;
 			++iCurData;
 		}
 	}
@@ -1533,25 +1539,26 @@ void CPCRenderTreeNode::AddPoly(const CPrePoly *pPoly, bool bOverrideLightmap)
 	const CPreLightMap *pLM = (eShader == ePCShader_Lightmap && !bOverrideLightmap && m_pTree && m_pCurLMAnim)
 		? m_pTree->GetPolyLMData(m_pCurLMAnim, pPoly)
 		: 0;
-	const bool bSingleTexelLM = (pLM && pLM->m_Width == 1 && pLM->m_Height == 1);
+	const bool bHasValidLM = (pLM && pLM->m_Width > 0 && pLM->m_Height > 0);
+	const float fMaxLMU = bHasValidLM ? ((pLM->m_Width == 1) ? 0.5f : ((float)pLM->m_Width - 0.5f)) : 0.0f;
+	const float fMaxLMV = bHasValidLM ? ((pLM->m_Height == 1) ? 0.5f : ((float)pLM->m_Height - 0.5f)) : 0.0f;
+
+	auto ClampPolyLMCoords = [&](CPCRenderVert3T &vert)
+	{
+		if (!bHasValidLM)
+			return;
+		vert.m_fU2 = (pLM->m_Width == 1) ? 0.5f : LTCLAMP(vert.m_fU2, 0.5f, fMaxLMU);
+		vert.m_fV2 = (pLM->m_Height == 1) ? 0.5f : LTCLAMP(vert.m_fV2, 0.5f, fMaxLMV);
+	};
 
 	CPCRenderVert3T v0(pPoly, 0);
-	if (bSingleTexelLM)
-	{
-		v0.m_fU2 = 0.5f;
-		v0.m_fV2 = 0.5f;
-	}
+	ClampPolyLMCoords(v0);
 	for (uint32 nAddLoop = 2; nAddLoop < pPoly->NumVerts(); ++nAddLoop)
 	{
 		CPCRenderVert3T v1(pPoly, nAddLoop - 1);
 		CPCRenderVert3T v2(pPoly, nAddLoop);
-		if (bSingleTexelLM)
-		{
-			v1.m_fU2 = 0.5f;
-			v1.m_fV2 = 0.5f;
-			v2.m_fU2 = 0.5f;
-			v2.m_fV2 = 0.5f;
-		}
+		ClampPolyLMCoords(v1);
+		ClampPolyLMCoords(v2);
 		m_aTris.push_back(
 			CTri(v0, v1, v2, pPoly, nSection, 
 				((nAddLoop == 2) ? CTri::k_nExterior0 : 0) | CTri::k_nExterior1 | ((nAddLoop == (pPoly->NumVerts() - 1)) ? CTri::k_nExterior2 : 0)));

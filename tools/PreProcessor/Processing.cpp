@@ -1195,10 +1195,20 @@ void DoProcessing(CProcessorGlobs *pGlobs)
 				lightMaker.Init(&world,
 					g_pGlobs->m_bShadows);
 
+				const float fRequestedRes = ParseLightTableRes(world.m_pInfoString);
 				world.m_LightTable.InitLightTableSize(
 												&world.m_PosMin,
 												&world.m_PosMax,
-												ParseLightTableRes(world.m_pInfoString));
+												fRequestedRes);
+				if (fRequestedRes > 0.0f && fabsf(world.m_LightTable.m_BlockSize.x - fRequestedRes) > 0.01f)
+				{
+					DrawStatusText(eST_Warning,
+						"LightTableRes %.3f exceeded safe LightGrid limit on world bounds; auto-adjusted to %.3f (%ux%ux%u)",
+						fRequestedRes, world.m_LightTable.m_BlockSize.x,
+						world.m_LightTable.m_LookupSize[0],
+						world.m_LightTable.m_LookupSize[1],
+						world.m_LightTable.m_LookupSize[2]);
+				}
 
 				clock_t Start = clock();
 				lightMaker.ProcessLight(world.m_LightTable, &world.m_pLightGrid, lightingPoints);

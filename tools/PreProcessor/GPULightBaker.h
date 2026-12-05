@@ -60,16 +60,43 @@ struct SGpuVec4
 
 struct SGpuClosestTreeNode
 {
+	float minX, minY, minZ;
 	uint32_t firstPoly;
+	float maxX, maxY, maxZ;
 	uint32_t polyCount;
 	uint32_t leftNode;
-	uint32_t pad;
+	uint32_t pad0, pad1, pad2;
 };
 
 struct SGpuClosestPoly
 {
-	float cx, cy, cz, radius;
-	float ambR, ambG, ambB, pad;
+	float minX, minY, minZ, radius;
+	float maxX, maxY, maxZ;
+	uint32_t firstVert;
+	float cx, cy, cz;
+	uint32_t numVerts;
+	float ambR, ambG, ambB;
+	uint32_t pad;
+	float normX, normY, normZ, planeDist;
+};
+
+static const uint32_t k_nGpuBspIn  = 0xFFFFFFFEu;
+static const uint32_t k_nGpuBspOut = 0xFFFFFFFFu;
+
+struct SGpuSolidWorld
+{
+	float minX, minY, minZ;
+	uint32_t rootNode;
+	float maxX, maxY, maxZ;
+	uint32_t bCheckAABB;
+};
+
+struct SGpuSolidBSPNode
+{
+	float nx, ny, nz, dist;
+	uint32_t frontChild;
+	uint32_t backChild;
+	uint32_t pad0, pad1;
 };
 
 struct SGpuPolyJob
@@ -141,6 +168,7 @@ public:
 		const float closestMax[3],
 		const std::vector<SGpuClosestTreeNode> &closestNodes,
 		const std::vector<SGpuClosestPoly> &closestPolys,
+		const std::vector<SGpuVec4> &closestVerts,
 		std::string &outStatusMsg);
 
 	void Shutdown();
@@ -151,6 +179,18 @@ public:
 
 	bool UpdateLights(const std::vector<SGpuLight> &lights);
 
+	bool UploadSolidBSP(
+		const std::vector<SGpuSolidWorld> &solidWorlds,
+		const std::vector<SGpuSolidBSPNode> &solidNodes);
+	bool HasSolidBSP() const;
+
+	bool ResolveGridSamples(
+		const float lookupStart[3],
+		const float blockSize[3],
+		const uint32_t lookupSize[3],
+		float *pOutPosXYZ,
+		uint8_t *pOutStates);
+
 	bool ComputeLightGrid(
 		const float lookupStart[3],
 		const float blockSize[3],
@@ -160,7 +200,8 @@ public:
 		bool bAmbient,
 		bool bVolumetricAmbient,
 		const std::vector<SGpuLight> &gridLights,
-		float *pOutRGBFloats);
+		float *pOutRGBFloats,
+		const float *pSamplePositionsXYZ = NULL);
 
 	bool ComputeLightmapBatch(
 		const float sunDir[3],
@@ -174,7 +215,8 @@ public:
 		const std::vector<SGpuEdgePoly> &edgePolys,
 		const std::vector<SGpuVec4> &edgePlanes,
 		uint32_t totalCells,
-		std::vector<SGpuVec4> &outCellColors);
+		std::vector<SGpuVec4> &outCellColors,
+		bool bSuperSample = false);
 
 private:
 	struct Impl;

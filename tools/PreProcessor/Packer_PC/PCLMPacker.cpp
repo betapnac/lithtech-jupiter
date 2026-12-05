@@ -408,7 +408,7 @@ uint32 GetNextPow2(uint32 nValue)
 		nResult = nOneBitLess;
 	}
 
-	if (nResult == nValue)
+	if (nResult == nValue || nResult >= 0x80000000u)
 		return nResult;
 	else
 		return nResult << 1;
@@ -416,32 +416,36 @@ uint32 GetNextPow2(uint32 nValue)
 
 void CPCLMPacker::GetNewPageDims(TPolySortList::const_iterator iStart, TPolySortList::const_iterator iEnd, uint32 *pDimsX, uint32 *pDimsY)
 {
-	*pDimsX = 0;
-	*pDimsY = 0;
+	uint32 nMaxX = 0;
+	uint32 nMaxY = 0;
 
-	// Find the largest extents in each dimension
-	TPolySortList::const_iterator iCurPoly = iStart;
-	for (; iCurPoly != iEnd; ++iCurPoly)
+	// Find the largest extents in each dimension and total packed area safely in 64-bit
+	uint64 nTotalArea = 0;
+	for (TPolySortList::const_iterator iCurPoly = iStart; iCurPoly != iEnd; ++iCurPoly)
 	{
-		*pDimsX = LTMAX(*pDimsX, (*iCurPoly)->m_nSize[0]);
-		*pDimsY = LTMAX(*pDimsY, (*iCurPoly)->m_nSize[1]);
+		const uint32 nSX = (*iCurPoly)->m_nSize[0];
+		const uint32 nSY = (*iCurPoly)->m_nSize[1];
+		nMaxX = LTMAX(nMaxX, nSX);
+		nMaxY = LTMAX(nMaxY, nSY);
+		nTotalArea += (uint64)nSX * (uint64)nSY;
 	}
 
-	// Add some space for the rest of the polys in the page
-	uint32 nAreaRemaining = 0;
-	iCurPoly = iStart;
-	for (; iCurPoly != iEnd; ++iCurPoly)
+	// Only widen beyond nMaxX if total polygon area exceeds the bounding box nMaxX * nMaxY
+	const uint64 nBoxArea = (uint64)nMaxX * (uint64)nMaxY;
+	if (nTotalArea > nBoxArea && nMaxY > 0)
 	{
-		nAreaRemaining += (*iCurPoly)->m_nSize[0] * (*iCurPoly)->m_nSize[1];
+		const uint64 nExcessArea = nTotalArea - nBoxArea;
+		const uint64 nAddWidth = nExcessArea / ((uint64)nMaxY * 2ULL);
+		nMaxX = (uint32)LTMIN<uint64>((uint64)nMaxX + nAddWidth, (uint64)CPCLMPage::k_MaxSize);
 	}
-	nAreaRemaining -= *pDimsX * *pDimsY;
 
-	*pDimsX += nAreaRemaining / (*pDimsY * 2);
+	// m_nSize already includes the 2-pixel border; round the usable lightmap area to pow2, then add 2 back.
+	const uint32 nUsableX = (nMaxX > 2) ? (nMaxX - 2) : 1;
+	const uint32 nUsableY = (nMaxY > 2) ? (nMaxY - 2) : 1;
 
-	// Get the final dims
-	*pDimsX = GetNextPow2(*pDimsX) + 2;
+	*pDimsX = GetNextPow2(LTMIN(nUsableX, (uint32)(CPCLMPage::k_MaxSize - 2))) + 2;
 	*pDimsX = LTCLAMP(*pDimsX, CPCLMPage::k_MinSize, CPCLMPage::k_MaxSize);
-	*pDimsY = GetNextPow2(*pDimsY) + 2;
+	*pDimsY = GetNextPow2(LTMIN(nUsableY, (uint32)(CPCLMPage::k_MaxSize - 2))) + 2;
 	*pDimsY = LTCLAMP(*pDimsY, CPCLMPage::k_MinSize, CPCLMPage::k_MaxSize);
 }
 
@@ -568,7 +572,7 @@ void CPCLMPacker::CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cS
 	SLMDataGrid sLMGrid(pTempData, pPage->m_nWidth, pPage->m_nHeight);
 
 	// Allocate a temporary array to get the old lightmaps from
-	LM_DATA aDecompBuffer[LIGHTMAP_MAX_DATA_SIZE];
+	std::vector<LM_DATA> aDecompBuffer(LIGHTMAP_MAX_TOTAL_PIXELS * 3, 0);
 
 	TPolyTrackMap::iterator iCurPoly = m_cPolyMap.begin();
 	for (; iCurPoly != m_cPolyMap.end(); ++iCurPoly)
@@ -576,6 +580,22 @@ void CPCLMPacker::CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cS
 		CPolyTrack &cCurPoly = iCurPoly->second;
 		if (cCurPoly.m_nPageIndex != nPage)
 			continue;
+
+		const CPreLightMap *pLM = cCurPoly.m_pLMData;
+		if (!pLM || pLM->m_Width == 0 || pLM->m_Height == 0 ||
+			pLM->m_Width > LIGHTMAP_MAX_PIXELS_I || pLM->m_Height > LIGHTMAP_MAX_PIXELS_I ||
+			(cCurPoly.m_nMin[0] + pLM->m_Width + 2) > pPage->m_nWidth ||
+			(cCurPoly.m_nMin[1] + pLM->m_Height + 2) > pPage->m_nHeight)
+		{
+			ASSERT(!"Invalid lightmap dimensions for atlas packing");
+			continue;
+		}
+
+		if (!pLM->Decompress(&aDecompBuffer[0]))
+		{
+			ASSERT(!"Failed to decompress lightmap during atlas packing");
+			continue;
+		}
 
 		// Add the poly to the section's polygon map
 		RECT rPolyRect;
@@ -586,14 +606,12 @@ void CPCLMPacker::CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cS
 		ASSERT(cSection.m_cLMPolyMap.find(iCurPoly->first) == cSection.m_cLMPolyMap.end());
 		cSection.m_cLMPolyMap[iCurPoly->first] = rPolyRect;
 
-		cCurPoly.m_pLMData->Decompress(aDecompBuffer);
-
 		// Copy the lightmap into the final buffer
 		uint32 nDataOfs = (cCurPoly.m_nMin[0] + 1) * 3 + (cCurPoly.m_nMin[1] + 1) * nDataStride;
 		LM_DATA *pDataLine = &pTempData[nDataOfs];
-		LM_DATA *pDecompLine = aDecompBuffer;
-		uint32 nDecompStride = cCurPoly.m_pLMData->m_Width * 3;
-		for (uint32 nCopyY = 0; nCopyY < cCurPoly.m_pLMData->m_Height; ++nCopyY)
+		LM_DATA *pDecompLine = &aDecompBuffer[0];
+		uint32 nDecompStride = pLM->m_Width * 3;
+		for (uint32 nCopyY = 0; nCopyY < pLM->m_Height; ++nCopyY)
 		{
 			memcpy(pDataLine, pDecompLine, nDecompStride);
 			pDataLine += nDataStride;

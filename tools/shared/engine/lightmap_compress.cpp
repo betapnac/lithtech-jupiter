@@ -175,7 +175,7 @@ LTBOOL CompressLMData(const uint8 *pData,
 LTBOOL DecompressLMData(const uint8 *pCompressed, uint32 dataLen, uint8 *pOut)
 {
 	//sanity checks
-	if((pCompressed == NULL) || (pOut == NULL))
+	if((pCompressed == NULL) || (pOut == NULL) || (dataLen == 0))
 	{
 		ASSERT(FALSE);
 		return FALSE;
@@ -186,6 +186,7 @@ LTBOOL DecompressLMData(const uint8 *pCompressed, uint32 dataLen, uint8 *pOut)
 
 	//cursor in the output buffer
 	uint8* pCurrOut = pOut;
+	uint8* pEndOut  = pOut + (LIGHTMAP_MAX_TOTAL_PIXELS * 3);
 
 	//run through the input buffer
 	for(; nCurrPos < dataLen; )
@@ -199,6 +200,21 @@ LTBOOL DecompressLMData(const uint8 *pCompressed, uint32 dataLen, uint8 *pOut)
 		
 		//blit the color span
 		uint32 nRunLen = (uint32)(nTag & 0x7F) + 1;
+
+		//bounds check output buffer
+		if((size_t)(pEndOut - pCurrOut) < (size_t)nRunLen * 3u)
+		{
+			ASSERT(FALSE);
+			return FALSE;
+		}
+
+		//bounds check input stream
+		const uint32 nInputBytesNeeded = bIsRun ? 3u : (nRunLen * 3u);
+		if(dataLen - nCurrPos < nInputBytesNeeded)
+		{
+			ASSERT(FALSE);
+			return FALSE;
+		}
 
 		for(uint32 nCurrPel = 0; nCurrPel < nRunLen; nCurrPel++)
 		{

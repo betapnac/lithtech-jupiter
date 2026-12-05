@@ -33,9 +33,11 @@
 #include "lightmapdefs.h"
 #include "prelightmap.h"
 #include "noise.h"
+#include "bspgen.h"
 
 #include <algorithm>
 #include <map>
+#include <unordered_map>
 
 //the name to use for the main base lightmap animation (every world has this one)
 // This isn't used by the engine anymore, so it doesn't have much meaning anymore
@@ -71,6 +73,13 @@ static inline bool ShouldLightmap(CPrePoly *pPoly)
 		!(pPoly->GetPPFlags() & PP_PHYSICSONLY);
 }
 
+static inline float SafePowAtten(float fMaxDist, float fExp)
+{
+	if (fMaxDist > 0.0f)
+		return powf(fMaxDist, fExp);
+	return (fExp == 0.0f) ? 1.0f : 0.0f;
+}
+
 static inline PVector CalcLightSample(
 							const CLightDef *pLight,
 							const PVector &lightPos,
@@ -79,25 +88,29 @@ static inline PVector CalcLightSample(
 							float fSurfaceDot,
 							PReal distSqr)
 {
-	float distPercent;
+	float distPercent = 0.0f;
 
 	//calculate the distance attenuation
 	switch (pLight->m_eAttenuation)
 	{
 		case CLightDef::eAttenuation_D3D :
 		{
-			distPercent = 1.0f / (pLight->m_A + pLight->m_B * sqrtf(distSqr) + pLight->m_C * distSqr); 
+			const float denom = pLight->m_A + pLight->m_B * sqrtf(distSqr) + pLight->m_C * distSqr;
+			distPercent = (fabsf(denom) > 1e-10f) ? (1.0f / denom) : 0.0f;
 		}
 		break;
 		case CLightDef::eAttenuation_Quartic : 
 		{
-			distPercent = 1.0f - (distSqr / pLight->m_MaxDistSqr);
-			distPercent *= distPercent;
+			const float ratio = (pLight->m_MaxDistSqr > 0.0f) ? (distSqr / pLight->m_MaxDistSqr) : 1.0f;
+			const float f = LTMAX(0.0f, 1.0f - ratio);
+			distPercent = f * f;
 		}
 		break;
 		case CLightDef::eAttenuation_Linear : 
 		{
-			distPercent = 1.0f - (sqrtf(distSqr) / pLight->m_MaxDist);
+			distPercent = (pLight->m_MaxDist > 0.0f)
+				? LTMAX(0.0f, 1.0f - (sqrtf(distSqr) / pLight->m_MaxDist))
+				: 0.0f;
 		}
 		break;
 	}
@@ -105,13 +118,20 @@ static inline PVector CalcLightSample(
 
 	if(pLight->m_bDirectional)
 	{
-		PVector rayDir		= samplePos - lightPos;
-		float dot			= rayDir.Dot(lightDir) / rayDir.Mag();		
-		float fovDotLimit	= pLight->GetCosFOV();
+		const PVector rayDir = samplePos - lightPos;
+		const float rayMagSqr = rayDir.MagSqr();
+		if(rayMagSqr <= 1e-10f)
+		{
+			return PVector(0.0f, 0.0f, 0.0f);
+		}
+
+		const float dot			= rayDir.Dot(lightDir) / sqrtf(rayMagSqr);
+		const float fovDotLimit	= pLight->GetCosFOV();
 
 		if(dot > fovDotLimit)
 		{
-			float anglePercent = (dot - fovDotLimit) / (1.0f - fovDotLimit);
+			const float fovDenom = 1.0f - fovDotLimit;
+			const float anglePercent = (fovDenom > 1e-6f) ? ((dot - fovDotLimit) / fovDenom) : 1.0f;
 
 			return pLight->m_InnerColor * (anglePercent * distPercent * fSurfaceDot);
 		}
@@ -128,10 +148,13 @@ static inline PVector CalcLightSample(
 
 static float CalcSampleSurfaceDot(const PVector &lightPos, const PVector &samplePos, const PVector &vNormal)
 {
-  	LTVector vSampleDir = lightPos - samplePos;
-  	vSampleDir.Norm();
-  	float fSurfaceDot = vSampleDir.Dot(vNormal);
-  	return LTMAX(fSurfaceDot, 0.0f);
+	LTVector vSampleDir = lightPos - samplePos;
+	const float fMagSqr = vSampleDir.MagSqr();
+	if (fMagSqr <= 1e-12f)
+		return 0.0f;
+	vSampleDir /= sqrtf(fMagSqr);
+	float fSurfaceDot = vSampleDir.Dot(vNormal);
+	return LTMAX(fSurfaceDot, 0.0f);
 }
 
 static inline PVector CalcLightSample(
@@ -170,6 +193,8 @@ CLightMapMaker::CLightMapMaker()
 	m_bThreadError	= false;
 	m_fSunRayLength = 0.0f;
 	m_bApplyBrushAmbient = true;
+	m_bHasGridSampleCache = false;
+	m_aCachedGridLookupSize[0] = m_aCachedGridLookupSize[1] = m_aCachedGridLookupSize[2] = 0;
 }
 
 
@@ -198,7 +223,8 @@ bool CLightMapMaker::Init(CPreMainWorld *pWorld,
 
 	m_pWorld			= pWorld;
 	m_bClipLight		= bClipLight;
-	m_bOverSample		= g_pGlobs->m_bLMOverSample;
+	// SuperSample already runs a centered sub-texel tent filter; skip redundant LMOverSample 2x2 DownSample blur.
+	m_bOverSample		= g_pGlobs->m_bLMOverSample && !g_pGlobs->m_bLMSuperSample;
 
 	// Get ambient light levels out of the world info string.
 	ParseAmbientLight(pWorld->m_pInfoString, &m_AmbientLight);
@@ -282,14 +308,25 @@ bool CLightMapMaker::Init(CPreMainWorld *pWorld,
 
 void CLightMapMaker::Term()
 {
+	ClearGridSampleCache();
+	std::vector<SGpuSolidWorld>().swap(m_aLightSolidWorlds);
+	std::vector<SGpuSolidBSPNode>().swap(m_aLightSolidNodes);
 	m_GPUBaker.Shutdown();
 	m_AmbientBVH.Clear();
 
+	m_cPolyTree_World.Clear();
+	m_Polies.Term();
+	m_LMMWorlds.Term();
+
 	DeleteAndClearArray( m_LightDefs );
-	m_PoliesByPlaneDist.clear();
-	m_CachedPolyEdgePlanes.clear();
+	std::vector<SPolyPlaneEntry>().swap(m_PoliesByPlaneDist);
+	TPlaneList().swap(m_CachedPolyEdgePlanes);
 
 	m_LightingBSP.FreeBSP();
+
+	m_pCurAnim = NULL;
+	m_pCurFrame = NULL;
+	m_pCurLightGroup = NULL;
 
 	if(m_ThreadCS)
 	{
@@ -438,6 +475,7 @@ bool CLightMapMaker::InitPolyTree()
 	clock_t nStartTime = clock();
 
 	// Clear the poly trees
+	ClearGridSampleCache();
 	m_cPolyTree_World.Clear();
 
 	// Go count the polys that we're going to be using
@@ -561,6 +599,7 @@ bool CLightMapMaker::InitBSP()
 		DrawStatusText(eST_Error, "World not initialized for InitBSP");
 		return false;
 	}
+	ClearGridSampleCache();
 
 	//we need to build up a list of every polygon that blocks light
 	PrePolyArray	PolyList;
@@ -656,9 +695,14 @@ bool CLightMapMaker::InitBSP()
 		
 	}
 
-	if (bSuccess && g_pGlobs && g_pGlobs->m_bUseGPU)
+	if (bSuccess)
 	{
-		InitGPUBaker(PolyList);
+		BuildLightSolidBSP();
+		SetProgressBar(0.0f);
+		if (g_pGlobs && g_pGlobs->m_bUseGPU)
+		{
+			InitGPUBaker(PolyList);
+		}
 	}
 
 	//clean up and return
@@ -671,6 +715,7 @@ struct SLightGridJobState
 {
 	CLightMapMaker *m_pMaker;
 	const LightTable *m_pDims;
+	const float *m_pSampleFloats;
 	PVector *m_pTable;
 	bool m_bAmbient;
 	uint32 m_nTotalPoints;
@@ -681,13 +726,470 @@ struct SLightGridJobState
 	void *m_pCS;
 };
 
+struct SGridSamplePrepState
+{
+	const CLightMapMaker *m_pMaker;
+	const LightTable *m_pDims;
+	uint8 *m_pSampleStates;
+	float *m_pSampleFloats;
+	uint32 m_nTotalPoints;
+	uint32 m_nNextPoint;
+	uint32 m_nCompletedPoints;
+	int32 m_nLastPct;
+	void *m_pCS;
+};
+
+void CLightMapMaker::ClearGridSampleCache()
+{
+	m_bHasGridSampleCache = false;
+	m_aCachedGridLookupSize[0] = 0;
+	m_aCachedGridLookupSize[1] = 0;
+	m_aCachedGridLookupSize[2] = 0;
+	std::vector<uint8>().swap(m_aGridSampleStates);
+	std::vector<float>().swap(m_aGridSamplePosFloats);
+}
+
+bool CLightMapMaker::IsPointInWorldSolid(const LTVector &vPos) const
+{
+	const uint32_t nNodeCount = (uint32_t)m_aLightSolidNodes.size();
+	for (size_t wi = 0; wi < m_aLightSolidWorlds.size(); ++wi)
+	{
+		const SGpuSolidWorld &sw = m_aLightSolidWorlds[wi];
+		if (sw.bCheckAABB != 0u)
+		{
+			if (vPos.x < sw.minX || vPos.x > sw.maxX ||
+				vPos.y < sw.minY || vPos.y > sw.maxY ||
+				vPos.z < sw.minZ || vPos.z > sw.maxZ)
+			{
+				continue;
+			}
+		}
+
+		uint32_t nodeIdx = sw.rootNode;
+		for (uint32_t step = 0u; step < 16384u && nodeIdx < nNodeCount; ++step)
+		{
+			const SGpuSolidBSPNode &bn = m_aLightSolidNodes[nodeIdx];
+			const float fDot = bn.nx * vPos.x + bn.ny * vPos.y + bn.nz * vPos.z - bn.dist;
+			nodeIdx = (fDot >= 0.0f) ? bn.frontChild : bn.backChild;
+		}
+		if (nodeIdx == k_nGpuBspOut)
+			return true;
+	}
+
+	return false;
+}
+
+void CLightMapMaker::ResolveGridPointSample(const LTVector &vGridPos, SLightGridSample &outSample) const
+{
+	outSample.m_vSamplePos = vGridPos;
+	const bool bInSolid = IsPointInWorldSolid(vGridPos);
+
+	// Open-air points only need polygons within < 0.05u, allowing tight BVH pruning on CPU.
+	const float fMaxDistSqr = bInSolid ? FLT_MAX : (0.055f * 0.055f);
+	SClosestPolyHit cHit;
+	if (!m_cPolyTree_World.GetClosestPolyEx(vGridPos, &cHit, fMaxDistSqr))
+	{
+		outSample.m_nState = bInSolid ? eGridSample_UnresolvedSolid : eGridSample_OpenAir;
+		return;
+	}
+
+	LTVector vNormal = cHit.m_vNormal;
+	float fPlaneDist = cHit.m_fPlaneDist;
+	const float fNormMagSqr = vNormal.MagSqr();
+	if (fNormMagSqr > 1e-12f && fabsf(fNormMagSqr - 1.0f) > 1e-4f)
+	{
+		const float fInvMag = 1.0f / sqrtf(fNormMagSqr);
+		vNormal *= fInvMag;
+		fPlaneDist *= fInvMag;
+	}
+
+	const float fSignedPlaneDist = vNormal.Dot(vGridPos) - fPlaneDist;
+
+	if (!bInSolid)
+	{
+		// If an open-air grid point sits flush against a front surface (< 0.05u),
+		// nudge it slightly forward so light rays and volumetric ambient do not self-clip.
+		if (cHit.m_fMinDistSqr < (0.05f * 0.05f) &&
+			fSignedPlaneDist >= -0.01f &&
+			fSignedPlaneDist < 0.05f)
+		{
+			const LTVector vNudged = vGridPos + vNormal * (0.05f - fSignedPlaneDist);
+			if (!IsPointInWorldSolid(vNudged))
+				outSample.m_vSamplePos = vNudged;
+		}
+		outSample.m_nState = eGridSample_OpenAir;
+		return;
+	}
+
+	// Grid point sits inside a ClipLight=TRUE solid: push just outside the nearest front surface.
+	LTVector aCandidates[4];
+	uint32 nCandCount = 0;
+
+	const LTVector vEscape = cHit.m_vClosestPt - vGridPos;
+	const float fEscapeLenSqr = vEscape.MagSqr();
+	bool bHasEscapeDir = false;
+	LTVector vEscapeDir(0.0f, 0.0f, 0.0f);
+	if (fEscapeLenSqr > 1e-6f)
+	{
+		vEscapeDir = vEscape / sqrtf(fEscapeLenSqr);
+		if (vEscapeDir.Dot(vNormal) > 0.05f)
+			bHasEscapeDir = true;
+	}
+
+	if (bHasEscapeDir)
+		aCandidates[nCandCount++] = cHit.m_vClosestPt + vEscapeDir * 0.25f;
+	aCandidates[nCandCount++] = cHit.m_vClosestPt + vNormal * 0.25f;
+	if (bHasEscapeDir)
+		aCandidates[nCandCount++] = cHit.m_vClosestPt + vEscapeDir * 0.50f;
+	aCandidates[nCandCount++] = cHit.m_vClosestPt + vNormal * 0.50f;
+
+	for (uint32 i = 0; i < nCandCount; ++i)
+	{
+		if (!IsPointInWorldSolid(aCandidates[i]))
+		{
+			outSample.m_vSamplePos = aCandidates[i];
+			outSample.m_nState = eGridSample_Resolved;
+			return;
+		}
+	}
+
+	outSample.m_nState = eGridSample_UnresolvedSolid;
+}
+
+void CLightMapMaker::GridSamplePrepCB(void *pUser)
+{
+	SGridSamplePrepState *pState = (SGridSamplePrepState*)pUser;
+	const LightTable &Dims = *pState->m_pDims;
+	const uint32 nSizeX = Dims.m_LookupSize[0];
+	const uint32 nSizeY = Dims.m_LookupSize[1];
+	const PReal fXSize = (PReal)Dims.m_BlockSize.x;
+	const PReal fYSize = (PReal)Dims.m_BlockSize.y;
+	const PReal fZSize = (PReal)Dims.m_BlockSize.z;
+	const uint32 k_nChunkSize = 128;
+
+	for (;;)
+	{
+		uint32 nStart = 0, nEnd = 0;
+		thd_EnterCriticalSection(pState->m_pCS);
+			if (pState->m_nNextPoint < pState->m_nTotalPoints)
+			{
+				nStart = pState->m_nNextPoint;
+				nEnd = nStart + k_nChunkSize;
+				if (nEnd > pState->m_nTotalPoints)
+					nEnd = pState->m_nTotalPoints;
+				pState->m_nNextPoint = nEnd;
+			}
+		thd_LeaveCriticalSection(pState->m_pCS);
+
+		if (nStart >= nEnd)
+			break;
+
+		uint32 nX = nStart % nSizeX;
+		uint32 nTmp = nStart / nSizeX;
+		uint32 nY = nTmp % nSizeY;
+		uint32 nZ = nTmp / nSizeY;
+
+		for (uint32 nIdx = nStart; nIdx < nEnd; ++nIdx)
+		{
+			const LTVector vGridPos = PVector(nX * fXSize, nY * fYSize, nZ * fZSize) + Dims.m_LookupStart;
+			CLightMapMaker::SLightGridSample sample;
+			pState->m_pMaker->ResolveGridPointSample(vGridPos, sample);
+
+			pState->m_pSampleStates[nIdx] = sample.m_nState;
+			pState->m_pSampleFloats[(size_t)nIdx * 3 + 0] = sample.m_vSamplePos.x;
+			pState->m_pSampleFloats[(size_t)nIdx * 3 + 1] = sample.m_vSamplePos.y;
+			pState->m_pSampleFloats[(size_t)nIdx * 3 + 2] = sample.m_vSamplePos.z;
+
+			if (++nX >= nSizeX)
+			{
+				nX = 0;
+				if (++nY >= nSizeY)
+				{
+					nY = 0;
+					++nZ;
+				}
+			}
+		}
+
+		thd_EnterCriticalSection(pState->m_pCS);
+			pState->m_nCompletedPoints += (nEnd - nStart);
+			if (pState->m_nTotalPoints > 0)
+			{
+				const int32 nPct = (int32)(((uint64)pState->m_nCompletedPoints * 100) / pState->m_nTotalPoints);
+				if (nPct != pState->m_nLastPct)
+				{
+					pState->m_nLastPct = nPct;
+					SetProgressBar((float)pState->m_nCompletedPoints / (float)pState->m_nTotalPoints);
+				}
+			}
+		thd_LeaveCriticalSection(pState->m_pCS);
+	}
+}
+
+static bool CalcSafeGridTotalPoints(const LightTable &Dims, uint32 &outTotalPoints)
+{
+	outTotalPoints = 0;
+	const uint32 x = Dims.m_LookupSize[0];
+	const uint32 y = Dims.m_LookupSize[1];
+	const uint32 z = Dims.m_LookupSize[2];
+	if (x == 0 || y == 0 || z == 0)
+		return true;
+
+	static const uint64 k_nMaxPointsForGrid = (0xFFFFFFFFULL / 16ULL);
+	const uint64 nXY = (uint64)x * (uint64)y;
+	const uint64 nXYZ = nXY * (uint64)z;
+	if (nXY > k_nMaxPointsForGrid || nXYZ > k_nMaxPointsForGrid)
+		return false;
+
+	if ((uint64)Dims.m_FullLookupSize != nXYZ)
+		return false;
+
+	outTotalPoints = (uint32)nXYZ;
+	return true;
+}
+
+bool CLightMapMaker::PrepareLightGridSamples(const LightTable &Dims)
+{
+	if (m_bHasGridSampleCache &&
+		m_CachedGridLookupStart == Dims.m_LookupStart &&
+		m_CachedGridBlockSize == Dims.m_BlockSize &&
+		m_aCachedGridLookupSize[0] == Dims.m_LookupSize[0] &&
+		m_aCachedGridLookupSize[1] == Dims.m_LookupSize[1] &&
+		m_aCachedGridLookupSize[2] == Dims.m_LookupSize[2])
+	{
+		return true;
+	}
+
+	uint32 nTotalPoints = 0;
+	if (!CalcSafeGridTotalPoints(Dims, nTotalPoints))
+		return false;
+	if ((uint64)nTotalPoints > (uint64)(0xFFFFFFFFULL / (uint64)(sizeof(float) * 3)))
+		return false;
+
+	ClearGridSampleCache();
+
+	try
+	{
+		m_aGridSamplePosFloats.resize((size_t)nTotalPoints * 3);
+		m_aGridSampleStates.resize(nTotalPoints);
+	}
+	catch (...)
+	{
+		ClearGridSampleCache();
+		return false;
+	}
+
+	if (nTotalPoints > 0)
+	{
+		bool bResolvedOnGPU = false;
+		if (m_GPUBaker.IsReady() && m_GPUBaker.HasSolidBSP())
+		{
+			const float lookupStart[3] = { Dims.m_LookupStart.x, Dims.m_LookupStart.y, Dims.m_LookupStart.z };
+			const float blockSize[3] = { (float)Dims.m_BlockSize.x, (float)Dims.m_BlockSize.y, (float)Dims.m_BlockSize.z };
+			const uint32_t lookupSize[3] = { Dims.m_LookupSize[0], Dims.m_LookupSize[1], Dims.m_LookupSize[2] };
+			bResolvedOnGPU = m_GPUBaker.ResolveGridSamples(
+				lookupStart, blockSize, lookupSize,
+				m_aGridSamplePosFloats.data(), m_aGridSampleStates.data());
+			if (!bResolvedOnGPU)
+			{
+				DrawStatusText(eST_Warning, "GPU LightGrid sample prep failed (%s); falling back to CPU",
+					m_GPUBaker.GetLastError().c_str());
+			}
+		}
+
+		if (!bResolvedOnGPU)
+		{
+			void *pCS = thd_CreateCriticalSection();
+			if (!pCS)
+			{
+				ClearGridSampleCache();
+				return false;
+			}
+
+			SGridSamplePrepState prepState;
+			prepState.m_pMaker = this;
+			prepState.m_pDims = &Dims;
+			prepState.m_pSampleStates = m_aGridSampleStates.data();
+			prepState.m_pSampleFloats = m_aGridSamplePosFloats.data();
+			prepState.m_nTotalPoints = nTotalPoints;
+			prepState.m_nNextPoint = 0;
+			prepState.m_nCompletedPoints = 0;
+			prepState.m_nLastPct = -1;
+			prepState.m_pCS = pCS;
+
+			const uint32 nChunks = (nTotalPoints + 127) / 128;
+			const uint32 nMaxThreads = (g_pGlobs) ? g_pGlobs->m_nThreads : 1;
+			const uint32 nThreads = thd_ResolveThreadCount(nMaxThreads, nChunks, MAX_THREADS);
+			thd_RunWorkers(GridSamplePrepCB, &prepState, nThreads);
+
+			thd_DeleteCriticalSection(pCS);
+			SetProgressBar(0.0f);
+		}
+	}
+
+	m_CachedGridLookupStart = Dims.m_LookupStart;
+	m_CachedGridBlockSize = Dims.m_BlockSize;
+	m_aCachedGridLookupSize[0] = Dims.m_LookupSize[0];
+	m_aCachedGridLookupSize[1] = Dims.m_LookupSize[1];
+	m_aCachedGridLookupSize[2] = Dims.m_LookupSize[2];
+	m_bHasGridSampleCache = true;
+	return true;
+}
+
+static void InpaintUnresolvedGridPoints(
+	const LightTable &Dims,
+	const std::vector<uint8> &sampleStates,
+	PVector *pTable)
+{
+	const uint32 nSizeX = Dims.m_LookupSize[0];
+	const uint32 nSizeY = Dims.m_LookupSize[1];
+	const uint32 nSizeZ = Dims.m_LookupSize[2];
+	uint32 nTotalPoints = 0;
+	if (!CalcSafeGridTotalPoints(Dims, nTotalPoints) || !pTable || nTotalPoints == 0 || sampleStates.size() != nTotalPoints)
+		return;
+
+	std::vector<uint8> aValid(nTotalPoints, 0);
+	std::vector<uint32> aPending;
+	for (uint32 i = 0; i < nTotalPoints; ++i)
+	{
+		if (sampleStates[i] != CLightMapMaker::eGridSample_UnresolvedSolid)
+			aValid[i] = 1;
+		else
+			aPending.push_back(i);
+	}
+	if (aPending.empty())
+		return;
+
+	struct SInpaintUpdate
+	{
+		uint32 idx;
+		PVector color;
+	};
+
+	const float fStepX = LTMAX(fabsf((float)Dims.m_BlockSize.x), 1.0f);
+	const float fStepY = LTMAX(fabsf((float)Dims.m_BlockSize.y), 1.0f);
+	const float fStepZ = LTMAX(fabsf((float)Dims.m_BlockSize.z), 1.0f);
+	const uint32 nSliceStride = nSizeX * nSizeY;
+
+	static const int32 k_aAxisDirs[6][3] = {
+		{ -1, 0, 0 }, { 1, 0, 0 },
+		{ 0, -1, 0 }, { 0, 1, 0 },
+		{ 0, 0, -1 }, { 0, 0, 1 }
+	};
+	const float aAxisWeights[6] = {
+		1.0f / fStepX, 1.0f / fStepX,
+		1.0f / fStepY, 1.0f / fStepY,
+		1.0f / fStepZ, 1.0f / fStepZ
+	};
+
+	enum { k_nMaxInpaintPasses = 8 };
+	std::vector<SInpaintUpdate> aUpdates;
+	aUpdates.reserve(aPending.size());
+	std::vector<uint32> aNextPending;
+	aNextPending.reserve(aPending.size());
+
+	for (uint32 nPass = 0; nPass < k_nMaxInpaintPasses && !aPending.empty(); ++nPass)
+	{
+		aUpdates.clear();
+		aNextPending.clear();
+
+		for (size_t pi = 0; pi < aPending.size(); ++pi)
+		{
+			const uint32 nIdx = aPending[pi];
+			const uint32 nX = nIdx % nSizeX;
+			const uint32 nTmp = nIdx / nSizeX;
+			const uint32 nY = nTmp % nSizeY;
+			const uint32 nZ = nTmp / nSizeY;
+
+			PVector vAccum(0.0f, 0.0f, 0.0f);
+			float fWeightSum = 0.0f;
+
+			for (uint32 d = 0; d < 6; ++d)
+			{
+				const int32 nx = (int32)nX + k_aAxisDirs[d][0];
+				const int32 ny = (int32)nY + k_aAxisDirs[d][1];
+				const int32 nz = (int32)nZ + k_aAxisDirs[d][2];
+				if (nx < 0 || nx >= (int32)nSizeX ||
+					ny < 0 || ny >= (int32)nSizeY ||
+					nz < 0 || nz >= (int32)nSizeZ)
+				{
+					continue;
+				}
+
+				const uint32 nNIdx = (uint32)nz * nSliceStride + (uint32)ny * nSizeX + (uint32)nx;
+				if (aValid[nNIdx])
+				{
+					const float w = aAxisWeights[d];
+					vAccum += pTable[nNIdx] * w;
+					fWeightSum += w;
+				}
+			}
+
+			if (fWeightSum == 0.0f)
+			{
+				for (int32 dz = -1; dz <= 1; ++dz)
+				{
+					const int32 nz = (int32)nZ + dz;
+					if (nz < 0 || nz >= (int32)nSizeZ) continue;
+					for (int32 dy = -1; dy <= 1; ++dy)
+					{
+						const int32 ny = (int32)nY + dy;
+						if (ny < 0 || ny >= (int32)nSizeY) continue;
+						for (int32 dx = -1; dx <= 1; ++dx)
+						{
+							const int32 manhattan = abs(dx) + abs(dy) + abs(dz);
+							if (manhattan <= 1) continue;
+							const int32 nx = (int32)nX + dx;
+							if (nx < 0 || nx >= (int32)nSizeX) continue;
+
+							const uint32 nNIdx = (uint32)nz * nSliceStride + (uint32)ny * nSizeX + (uint32)nx;
+							if (aValid[nNIdx])
+							{
+								const float rx = (float)dx * fStepX;
+								const float ry = (float)dy * fStepY;
+								const float rz = (float)dz * fStepZ;
+								const float w = 1.0f / sqrtf(rx * rx + ry * ry + rz * rz);
+								vAccum += pTable[nNIdx] * w;
+								fWeightSum += w;
+							}
+						}
+					}
+				}
+			}
+
+			if (fWeightSum > 0.0f)
+			{
+				SInpaintUpdate upd;
+				upd.idx = nIdx;
+				upd.color = vAccum / fWeightSum;
+				aUpdates.push_back(upd);
+			}
+			else
+			{
+				aNextPending.push_back(nIdx);
+			}
+		}
+
+		if (aUpdates.empty())
+			break;
+
+		for (size_t i = 0; i < aUpdates.size(); ++i)
+		{
+			pTable[aUpdates[i].idx] = aUpdates[i].color;
+			aValid[aUpdates[i].idx] = 1;
+		}
+		aPending.swap(aNextPending);
+	}
+}
+
 void CLightMapMaker::LightGridCB(void *pUser)
 {
 	SLightGridJobState *pState = (SLightGridJobState *)pUser;
 	CLightMapMaker *pMaker = pState->m_pMaker;
 
-	CLightBSPStack *pStack = pMaker->m_LightingBSP.CreateStack();
-	if(!pStack)
+	const bool bHasBSP = (pMaker->m_LightingBSP.GetNumNodes() > 0);
+	CLightBSPStack *pStack = bHasBSP ? pMaker->m_LightingBSP.CreateStack() : NULL;
+	if(bHasBSP && !pStack)
 	{
 		thd_EnterCriticalSection(pState->m_pCS);
 			pState->m_bError = true;
@@ -729,8 +1231,19 @@ void CLightMapMaker::LightGridCB(void *pUser)
 
 		for(uint32 nIndex = nStart; nIndex < nEnd; ++nIndex)
 		{
+			PVector vSamplePos;
+			if (pState->m_pSampleFloats)
+			{
+				const float *pSP = pState->m_pSampleFloats + (size_t)nIndex * 3;
+				vSamplePos.Init((PReal)pSP[0], (PReal)pSP[1], (PReal)pSP[2]);
+			}
+			else
+			{
+				vSamplePos = PVector(nX * fXSize, nY * fYSize, nZ * fZSize) + Dims.m_LookupStart;
+			}
+
 			pState->m_pTable[nIndex] = pMaker->LightGridPoint(
-				PVector(nX * fXSize, nY * fYSize, nZ * fZSize) + Dims.m_LookupStart,
+				vSamplePos,
 				pMaker->m_bClipLight, pState->m_bAmbient, pStack);
 
 			if(++nX >= nSizeX)
@@ -746,16 +1259,20 @@ void CLightMapMaker::LightGridCB(void *pUser)
 
 		thd_EnterCriticalSection(pState->m_pCS);
 			pState->m_nCompletedPoints += (nEnd - nStart);
-			int32 nPct = (int32)(((uint64)pState->m_nCompletedPoints * 100) / pState->m_nTotalPoints);
-			if(nPct != pState->m_nLastPct)
+			if (pState->m_nTotalPoints > 0)
 			{
-				pState->m_nLastPct = nPct;
-				SetProgressBar((float)pState->m_nCompletedPoints / (float)pState->m_nTotalPoints);
+				int32 nPct = (int32)(((uint64)pState->m_nCompletedPoints * 100) / pState->m_nTotalPoints);
+				if(nPct != pState->m_nLastPct)
+				{
+					pState->m_nLastPct = nPct;
+					SetProgressBar((float)pState->m_nCompletedPoints / (float)pState->m_nTotalPoints);
+				}
 			}
 		thd_LeaveCriticalSection(pState->m_pCS);
 	}
 
-	pMaker->m_LightingBSP.FreeStack(pStack);
+	if(pStack)
+		pMaker->m_LightingBSP.FreeStack(pStack);
 }
 
 //generates a lighting grid based upon the table that is passed in. The Callee
@@ -763,24 +1280,49 @@ void CLightMapMaker::LightGridCB(void *pUser)
 bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, bool bAmbient)
 {
 	ASSERT(pTable);
+	*pTable = NULL;
 
-	uint32 nTotalPoints = Dims.m_LookupSize[0] * Dims.m_LookupSize[1] * Dims.m_LookupSize[2];
+	uint32 nTotalPoints = 0;
+	if (!CalcSafeGridTotalPoints(Dims, nTotalPoints))
+	{
+		DrawStatusText(eST_Error, "LightGrid dimensions (%ux%ux%u) overflow uint32 / memory limits",
+			Dims.m_LookupSize[0], Dims.m_LookupSize[1], Dims.m_LookupSize[2]);
+		Term();
+		return false;
+	}
 	if(nTotalPoints == 0)
 	{
-		*pTable = new PVector[Dims.m_FullLookupSize];
+		if (Dims.m_FullLookupSize > 0)
+		{
+			*pTable = new PVector[Dims.m_FullLookupSize];
+			if (*pTable)
+			{
+				for (uint32 i = 0; i < Dims.m_FullLookupSize; ++i)
+					(*pTable)[i].Init(0.0f, 0.0f, 0.0f);
+			}
+		}
 		SetProgressBar(0.0f);
-		return (*pTable != NULL);
+		return (Dims.m_FullLookupSize == 0 || *pTable != NULL);
+	}
+
+	if (!PrepareLightGridSamples(Dims))
+	{
+		DrawStatusText(eST_Error, "Unable to prepare LightGrid sample positions");
+		Term();
+		return false;
 	}
 
 	if(m_GPUBaker.IsReady())
 	{
 		if(CreateLightGridGPU(Dims, pTable, bAmbient))
 		{
+			InpaintUnresolvedGridPoints(Dims, m_aGridSampleStates, *pTable);
 			SetProgressBar(0.0f);
 			return true;
 		}
 		DrawStatusText(eST_Warning, "GPU LightGrid failed (%s); falling back to CPU", m_GPUBaker.GetLastError().c_str());
 		m_GPUBaker.Shutdown();
+		*pTable = NULL;
 	}
 
 	//allocate it for CPU path
@@ -790,7 +1332,8 @@ bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, b
 	if(*pTable == NULL)
 	{
 		//failure
-		DrawStatusText(eST_Error, "Unable to allocate %dk for light grid", (Dims.m_FullLookupSize * sizeof(PVector)) / 1024);
+		const uint64 nKB = ((uint64)Dims.m_FullLookupSize * (uint64)sizeof(PVector)) / 1024ULL;
+		DrawStatusText(eST_Error, "Unable to allocate %I64uk for light grid", nKB);
 		Term();
 		return false;
 	}
@@ -799,6 +1342,8 @@ bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, b
 	if(!pCS)
 	{
 		DrawStatusText(eST_Error, "Unable to create critical section for light grid");
+		delete[] *pTable;
+		*pTable = NULL;
 		Term();
 		return false;
 	}
@@ -806,6 +1351,7 @@ bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, b
 	SLightGridJobState state;
 	state.m_pMaker = this;
 	state.m_pDims = &Dims;
+	state.m_pSampleFloats = (m_aGridSamplePosFloats.size() == (size_t)nTotalPoints * 3) ? m_aGridSamplePosFloats.data() : NULL;
 	state.m_pTable = *pTable;
 	state.m_bAmbient = bAmbient;
 	state.m_nTotalPoints = nTotalPoints;
@@ -825,9 +1371,13 @@ bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, b
 	{
 		//failure
 		DrawStatusText(eST_Error, "Unable to allocate memory for the BSP stack");
+		delete[] *pTable;
+		*pTable = NULL;
 		Term();
 		return false;
 	}
+
+	InpaintUnresolvedGridPoints(Dims, m_aGridSampleStates, *pTable);
 
 	//clear out our callback now
 	SetProgressBar(0.0f);
@@ -840,9 +1390,10 @@ bool CLightMapMaker::CreateLightGrid(const LightTable &Dims, PVector** pTable, b
 bool CLightMapMaker::LightLightingPoints( const std::vector<CLightingPoint>& lightingPoints )
 {
 	//create the stack for the ray casts
-	CLightBSPStack *pStack = m_LightingBSP.CreateStack();
+	const bool bHasBSP = (m_LightingBSP.GetNumNodes() > 0);
+	CLightBSPStack *pStack = bHasBSP ? m_LightingBSP.CreateStack() : NULL;
 
-	if(!pStack)
+	if(bHasBSP && !pStack)
 	{
 		//failure
 		DrawStatusText(eST_Error, "Unable to allocate memory for the BSP stack");
@@ -923,7 +1474,8 @@ bool CLightMapMaker::LightLightingPoints( const std::vector<CLightingPoint>& lig
 		SetProgressBar((float)nNumPointsLit / (float)nNumPointsToLight);
 	}
 
-	m_LightingBSP.FreeStack(pStack);
+	if (pStack)
+		m_LightingBSP.FreeStack(pStack);
 
 	return true;
 }
@@ -982,8 +1534,8 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 	uint32 nLightGridElapsed = clock() - nLightGridStart;	
 	DrawStatusText(eST_Normal, "Lighting grid took %.2f seconds to generate", (float)nLightGridElapsed / (float)CLOCKS_PER_SEC);
 
-	uint32 nLGSize = Dims.m_FullLookupSize * sizeof(DRGBColor);
-	DrawStatusText(eST_Normal, "Lighting grid size in memory: %dk", (nLGSize + 512) / 1024);
+	const uint64 nLGSize = (uint64)Dims.m_FullLookupSize * (uint64)sizeof(DRGBColor);
+	DrawStatusText(eST_Normal, "Lighting grid size in memory: %I64uk", (nLGSize + 512ULL) / 1024ULL);
 
 
 	uint32 nLightPointsStart = clock();
@@ -991,6 +1543,7 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 	if( !LightLightingPoints( lightingPoints ) )
 	{
 		DrawStatusText(eST_Error, "LightLightingPoints failed.");
+		if (pTable) { delete[] *pTable; *pTable = NULL; }
 		Term();
 		return false;
 	}
@@ -1006,6 +1559,7 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 	if(!SetVertexColors())
 	{
 		DrawStatusText(eST_Error, "SetVertexColors failed.");
+		if (pTable) { delete[] *pTable; *pTable = NULL; }
 		Term();
 		return false;
 	}
@@ -1024,6 +1578,7 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 
 		if(!CalculateLightFrame())
 		{			
+			if (pTable) { delete[] *pTable; *pTable = NULL; }
 			Term();
 			return false;
 		}
@@ -1039,6 +1594,7 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 
 		if (!BuildLightGroups(Dims))
 		{
+			if (pTable) { delete[] *pTable; *pTable = NULL; }
 			Term();
 			return false;
 		}
@@ -1278,9 +1834,13 @@ bool CLightMapMaker::BuildLightGroups(const LightTable &Dims)
 	if (!nNumLightGroups)
 		return true;
 
-	CLightBSPStack* pStack = m_LightingBSP.CreateStack();
-	if(!pStack)
+	const bool bHasBSP = (m_LightingBSP.GetNumNodes() > 0);
+	CLightBSPStack* pStack = bHasBSP ? m_LightingBSP.CreateStack() : NULL;
+	if(bHasBSP && !pStack)
+	{
+		m_bApplyBrushAmbient = true;
 		return false;
+	}
 
 
 	// Turn off the ambient light
@@ -1305,6 +1865,8 @@ bool CLightMapMaker::BuildLightGroups(const LightTable &Dims)
 
 		// Make a new group
 		CPreLightGroup *pLightGroup = new CPreLightGroup;
+		if (!pLightGroup)
+			continue;
 		pLightGroup->SetName(pCurObject->GetName());
 
 		// Use the new group
@@ -1333,6 +1895,7 @@ bool CLightMapMaker::BuildLightGroups(const LightTable &Dims)
 		if (fLargest < 0.001f)
 		{
 			delete pLightGroup;
+			m_pCurLightGroup = 0;
 			continue;
 		}
 
@@ -1344,6 +1907,7 @@ bool CLightMapMaker::BuildLightGroups(const LightTable &Dims)
 		if (!CalculateLightGroupData(Dims, pStack))
 		{
 			delete pLightGroup;
+			m_pCurLightGroup = 0;
 			continue;
 		}
 
@@ -1357,7 +1921,8 @@ bool CLightMapMaker::BuildLightGroups(const LightTable &Dims)
 	//reenable the per brush ambient
 	m_bApplyBrushAmbient = true;
 
-	m_LightingBSP.FreeStack(pStack);
+	if (pStack)
+		m_LightingBSP.FreeStack(pStack);
 
 	return true;
 }
@@ -1600,19 +2165,26 @@ void CLightMapMaker::BuildPolyPlaneIndex()
 	if (!m_pWorld)
 		return;
 
+	static const uint32 k_nSkipEdgeSurfFlags =
+		SURF_INVISIBLE | SURF_SKY | SURF_NONEXISTENT |
+		SURF_VISBLOCKER | SURF_PHYSICSBLOCKER | SURF_PARTICLEBLOCKER | SURF_RBSPLITTER;
+
 	std::vector<const CPrePoly*> indexPolies;
 	for (uint32 iModel = 0; iModel < m_pWorld->m_WorldModels.GetSize(); ++iModel)
 	{
 		CPreWorld *pModel = m_pWorld->m_WorldModels[iModel];
-		if (!pModel)
+		if (!pModel || (pModel->m_WorldInfoFlags & WIF_VISBSP))
 			continue;
 		for (GPOS pos = pModel->m_Polies; pos; )
 		{
 			const CPrePoly *pPoly = pModel->m_Polies.GetNext(pos);
 			if (!pPoly || pPoly->NumVerts() < 3)
 				continue;
-			// Unsplit brush polies (including PP_PHYSICSONLY) already represent the full coplanar surface.
+			// Unsplit brush polies (including PP_PHYSICSONLY) already represent the full coplanar surface,
+			// but skip invisible/sky/blocker surfaces so they never count as valid lightmap neighbors.
 			if (pPoly->GetPPFlags() & PP_LM_SPLIT)
+				continue;
+			if (pPoly->GetSurfaceFlags() & k_nSkipEdgeSurfFlags)
 				continue;
 			pPoly->CalcExtents(1.0f);
 			indexPolies.push_back(pPoly);
@@ -1651,6 +2223,7 @@ void CLightMapMaker::BuildPolyPlaneIndex()
 		h = MixHash64(h, CanonFloatBits(pPlane->m_Normal.x));
 		h = MixHash64(h, CanonFloatBits(pPlane->m_Normal.y));
 		h = MixHash64(h, CanonFloatBits(pPlane->m_Normal.z));
+		h = MixHash64(h, pPoly->m_WorldIndex);
 		h = MixHash64(h, nEdges);
 		for (uint32 e = 0; e < nEdges; ++e)
 		{
@@ -1666,7 +2239,7 @@ void CLightMapMaker::BuildPolyPlaneIndex()
 		for (uint32 cur = buckets[b]; cur != 0xFFFFFFFFu; cur = nextEntry[cur])
 		{
 			const SPolyPlaneEntry &entry = m_PoliesByPlaneDist[cur];
-			if (entry.m_nEdgeCount != nEdges)
+			if (entry.m_nEdgeCount != nEdges || entry.m_pPoly->m_WorldIndex != pPoly->m_WorldIndex)
 				continue;
 			const LTPlane *pOtherPlane = entry.m_pPoly->GetPlane();
 			if (CanonFloatBits(entry.m_fDist) != CanonFloatBits(pPlane->m_Dist) ||
@@ -1779,8 +2352,8 @@ void CLightMapMaker::CalcPolyEdgePlanes(const CPrePoly *pPoly, CLightMapMaker::T
 	{
 		const CPrePoly *pCurPoly = it->m_pPoly;
 
-		// Skip the poly we're actually calculating...
-		if (pCurPoly == pPoly)
+		// Skip the poly we're actually calculating or polies from another WorldModel...
+		if (pCurPoly == pPoly || pCurPoly->m_WorldIndex != pPoly->m_WorldIndex)
 			continue;
 
 		// It's not a neighbor if it doesn't overlap
@@ -1836,56 +2409,137 @@ LTVector CLightMapMaker::MovePointIntoPoly(const LTVector &vPos, const CLightMap
 	//some sanity checks
 	assert(cEdgeCounts.size() > 0);
 
-	//see if this lies within the source polygon, finding the closest edge, just in case it lies
-	//outside of boundaries
-	bool   bOutside = false;
+	uint32 nEdgeStart = 0;
 
-	uint32 nEndEdge  = 0;
-	uint32 nCurrEdge = 0;
+	bool bHasInside = false;
+	float fClosestInsideDistSqr = 1.0e12f;
+	LTVector vClosestInside = vPos;
 
-	float fClosestDistSqr = 1000000.0f;
-	LTVector vClosest = vPos;
+	bool bHasFallback = false;
+	float fClosestFallbackDistSqr = 1.0e12f;
+	LTVector vClosestFallback = vPos;
 
-	//alright, we are outside of the source polygon, we need to determine if it is inside any neighboring
-	//polygons, if it is, we can use the original version, otherwise we need to send back our version
-	//we pushed inside the polygon
-	for(uint32 nCurrPoly = 0; nCurrPoly < cEdgeCounts.size(); nCurrPoly++)
+	// Determine if vPos lies inside the source polygon or any neighboring coplanar polygon;
+	// otherwise iteratively push it inside along violated edge planes (with acute-corner bisector fallback).
+	for (uint32 nCurrPoly = 0; nCurrPoly < cEdgeCounts.size(); nCurrPoly++)
 	{
+		const uint32 nEndEdge = nEdgeStart + cEdgeCounts[nCurrPoly];
 		LTVector vResult = vPos;
+		bool bStartOutside = false;
+		bool bResultInside = false;
+		LTVector vViolNormSum(0.0f, 0.0f, 0.0f);
 
-		//figure out what edge we are supposed to stop on
-		nEndEdge += cEdgeCounts[nCurrPoly];
-
-		//now see if it is within that polygon
-		bOutside = false;
-		for(; nCurrEdge < nEndEdge; nCurrEdge++)
+		static const uint32 k_MaxPocsIters = 8;
+		for (uint32 iter = 0; iter < k_MaxPocsIters; ++iter)
 		{
-			float fEdgeDist = cEdgePlanes[nCurrEdge].DistTo(vResult);
-			if (fEdgeDist > -0.0001f)
+			const float fInset = (iter < 2) ? 0.1f : 0.005f;
+			bool bIterOutside = false;
+			for (uint32 e = nEdgeStart; e < nEndEdge; ++e)
 			{
-				bOutside = true;
-				vResult -= cEdgePlanes[nCurrEdge].m_Normal * (fEdgeDist + 0.1f);
+				const LTPlane &edgePlane = cEdgePlanes[e];
+				const float fEdgeDist = edgePlane.DistTo(vResult);
+				if (fEdgeDist > -0.0001f)
+				{
+					if (iter == 0)
+						bStartOutside = true;
+					bIterOutside = true;
+					vViolNormSum += edgePlane.m_Normal;
+					vResult -= edgePlane.m_Normal * (fEdgeDist + fInset);
+				}
+			}
+
+			if (!bIterOutside)
+			{
+				if (!bStartOutside)
+					return vPos;
+				bResultInside = true;
+				break;
+			}
+
+			if (iter == (k_MaxPocsIters - 1))
+			{
+				const float fNormSumMagSqr = vViolNormSum.MagSqr();
+				if (fNormSumMagSqr > 1e-8f)
+				{
+					const LTVector vBisectIn = -vViolNormSum / sqrtf(fNormSumMagSqr);
+					float fStep = 0.0f;
+					bool bNeedStep = false;
+					for (uint32 e = nEdgeStart; e < nEndEdge; ++e)
+					{
+						const LTPlane &edgePlane = cEdgePlanes[e];
+						const float fEdgeDist = edgePlane.DistTo(vResult);
+						if (fEdgeDist > -0.0001f)
+						{
+							const float fInRate = -edgePlane.m_Normal.Dot(vBisectIn);
+							if (fInRate > 0.02f)
+							{
+								const float t = (fEdgeDist + 0.02f) / fInRate;
+								if (!bNeedStep || t > fStep)
+								{
+									fStep = t;
+									bNeedStep = true;
+								}
+							}
+						}
+					}
+					if (bNeedStep && fStep > 0.0f)
+					{
+						vResult += vBisectIn * LTMIN(fStep, 32.0f);
+						for (uint32 cIter = 0; cIter < 2; ++cIter)
+						{
+							bool bCleanupOut = false;
+							for (uint32 e = nEdgeStart; e < nEndEdge; ++e)
+							{
+								const LTPlane &edgePlane = cEdgePlanes[e];
+								const float fEdgeDist = edgePlane.DistTo(vResult);
+								if (fEdgeDist > -0.0001f)
+								{
+									bCleanupOut = true;
+									vResult -= edgePlane.m_Normal * (fEdgeDist + 0.005f);
+								}
+							}
+							if (!bCleanupOut)
+								break;
+						}
+					}
+				}
+
+				bResultInside = true;
+				for (uint32 e = nEdgeStart; e < nEndEdge; ++e)
+				{
+					if (cEdgePlanes[e].DistTo(vResult) > 0.0001f)
+					{
+						bResultInside = false;
+						break;
+					}
+				}
 			}
 		}
 
-		//see if we were within this polygon
-		if(!bOutside)
+		const float fDistSqr = (vResult - vPos).MagSqr();
+		if (bResultInside)
 		{
-			//we were, the source position is OK
-			return vPos;
+			if (!bHasInside || fDistSqr < fClosestInsideDistSqr)
+			{
+				bHasInside = true;
+				fClosestInsideDistSqr = fDistSqr;
+				vClosestInside = vResult;
+			}
+		}
+		else if (!bHasInside)
+		{
+			if (!bHasFallback || fDistSqr < fClosestFallbackDistSqr)
+			{
+				bHasFallback = true;
+				fClosestFallbackDistSqr = fDistSqr;
+				vClosestFallback = vResult;
+			}
 		}
 
-		//see if this is the closest point
-		float fDistSqr = (vResult - vPos).MagSqr();
-		if(fDistSqr < fClosestDistSqr)
-		{
-			fClosestDistSqr = fDistSqr;
-			vClosest = vResult;
-		}
+		nEdgeStart = nEndEdge;
 	}
 
-	//we weren't within any of the neighboring polygons either, use the modified version
-	return vClosest;
+	return bHasInside ? vClosestInside : (bHasFallback ? vClosestFallback : vPos);
 }
 
 
@@ -2012,11 +2666,19 @@ bool CLightMapMaker::CalculateLightFrame()
 // Changes a lightmap from raw color data to shades of grey based on a normalized color
 void NormalizeLightmap(CPreLightMap *pLightmap, const LTVector &vColor)
 {
+	if (!pLightmap || pLightmap->m_Width == 0 || pLightmap->m_Height == 0 ||
+		pLightmap->m_Width > LIGHTMAP_MAX_PIXELS_I || pLightmap->m_Height > LIGHTMAP_MAX_PIXELS_I)
+	{
+		return;
+	}
+
 	// Decompress it
-	LM_DATA aDecompBuffer[LIGHTMAP_MAX_DATA_SIZE];
-	pLightmap->Decompress(aDecompBuffer);
-	LM_DATA *pEndOfData = &aDecompBuffer[pLightmap->m_Width * pLightmap->m_Height * 3];
-	LM_DATA *pCurData = aDecompBuffer;
+	std::vector<LM_DATA> aDecompBuffer(LIGHTMAP_MAX_TOTAL_PIXELS * 3, 0);
+	if (!pLightmap->Decompress(&aDecompBuffer[0]))
+		return;
+
+	LM_DATA *pCurData = &aDecompBuffer[0];
+	LM_DATA *pEndOfData = pCurData + (size_t)pLightmap->m_Width * (size_t)pLightmap->m_Height * 3u;
 	for (; pCurData != pEndOfData; pCurData += 3)
 	{
 		LTVector vLMColor((float)pCurData[0], (float)pCurData[1], (float)pCurData[2]);
@@ -2026,27 +2688,40 @@ void NormalizeLightmap(CPreLightMap *pLightmap, const LTVector &vColor)
 	}
 
 	// Re-compress it
-	pLightmap->Compress(pLightmap->m_Width, pLightmap->m_Height, aDecompBuffer);
+	pLightmap->Compress(pLightmap->m_Width, pLightmap->m_Height, &aDecompBuffer[0]);
 }
 
 bool CLightMapMaker::CalculateLightGroupLightGrid(const LightTable &Dims, const LTVector &vNormalizedColor)
 {
 	// Create the raw data
-	LTVector *pRawData;
+	LTVector *pRawData = NULL;
 	if (!CreateLightGrid(Dims, &pRawData, false))
 		return false;
 
 	// Convert the raw data into byte intensities
 	uint32 nNumSamples = Dims.m_FullLookupSize;
-	uint8 *pCookedData = new uint8[Dims.m_FullLookupSize];
+	if (nNumSamples == 0 || !pRawData)
+	{
+		delete[] pRawData;
+		CPreLightGroup::SLightGrid &cLightGrid = m_pCurLightGroup->GetLightGrid();
+		cLightGrid.m_vOffset.Init(0, 0, 0);
+		cLightGrid.m_vSize.Init(0, 0, 0);
+		return true;
+	}
+
+	uint8 *pCookedData = new uint8[nNumSamples];
+	if (!pCookedData)
+	{
+		delete[] pRawData;
+		return false;
+	}
 	LTVector *pRawFinger = pRawData;
 	uint8 *pCookedFinger = pCookedData;
 	LTVector *pRawEnd = &pRawData[nNumSamples];
-	uint8 *pCookedEnd = &pCookedData[nNumSamples];
 	for (; pRawFinger != pRawEnd; ++pRawFinger, ++pCookedFinger)
 	{
 		float fIntensity = pRawFinger->Dot(vNormalizedColor);
-		*pCookedFinger = (uint8)LTMIN(fIntensity, 255.0f);
+		*pCookedFinger = (uint8)LTCLAMP(fIntensity, 0.0f, 255.0f);
 	}
 
 	// Ok, we're done with the raw data now...
@@ -2095,7 +2770,22 @@ bool CLightMapMaker::CalculateLightGroupLightGrid(const LightTable &Dims, const 
 
 	// Allocate the data
 	ASSERT(cLightGrid.m_pSamples == 0);
-	cLightGrid.m_pSamples = new uint8[cLightGrid.GetTotalSampleCount()];
+	const uint64 nLGSamples64 = (uint64)cLightGrid.m_vSize.x * (uint64)cLightGrid.m_vSize.y * (uint64)cLightGrid.m_vSize.z;
+	if (nLGSamples64 > (uint64)nNumSamples || nLGSamples64 > 0xFFFFFFFFULL)
+	{
+		cLightGrid.m_vOffset.Init(0, 0, 0);
+		cLightGrid.m_vSize.Init(0, 0, 0);
+		delete[] pCookedData;
+		return false;
+	}
+	cLightGrid.m_pSamples = new uint8[(size_t)nLGSamples64];
+	if (!cLightGrid.m_pSamples)
+	{
+		cLightGrid.m_vOffset.Init(0, 0, 0);
+		cLightGrid.m_vSize.Init(0, 0, 0);
+		delete[] pCookedData;
+		return false;
+	}
 
 	// Copy it into place
 	uint32 nYStride = Dims.m_LookupSize[0];
@@ -2122,8 +2812,12 @@ bool CLightMapMaker::CalculateLightGroupLightGrid(const LightTable &Dims, const 
 
 bool CLightMapMaker::CalculateLightGroupData(const LightTable &Dims, CLightBSPStack* pStack)
 {
-	// Get 1/3 the color, which means we can use the dot product for calculating an average intensity value
-	LTVector vNormalizedColor = m_pCurLightGroup->GetColor() / 3.0f;
+	// Least-squares intensity projection so runtime (m_vColor * intensity) reconstructs saturated & white groups accurately.
+	const LTVector &vGroupColor = m_pCurLightGroup->GetColor();
+	const float fGroupColorMagSqr = vGroupColor.MagSqr();
+	LTVector vNormalizedColor = (fGroupColorMagSqr > 1e-6f)
+		? (vGroupColor / fGroupColorMagSqr)
+		: LTVector(0.0f, 0.0f, 0.0f);
 
 	// Generate the lighting grid
 	if (!CalculateLightGroupLightGrid(Dims, vNormalizedColor))
@@ -2587,6 +3281,7 @@ void CLightMapMaker::GetLightDefs()
 			m_LightDefs.Append( pLight );
 
 			float fBrightScale = 1.0f;
+			bool bLightObjects = true;
 
 			pLight->m_pObject = pObject;
 
@@ -2631,9 +3326,19 @@ void CLightMapMaker::GetLightDefs()
 				pLight->m_bShadowMesh = (pBoolProp->m_Value) ? true : false;
 			}
 
+			if((pBoolProp = (CBoolProp*)pPropList->GetProp("LightObjects")) && pBoolProp->m_Type == PT_BOOL)
+			{
+				bLightObjects = (pBoolProp->m_Value) ? true : false;
+			}
+
 			if((pBoolProp = (CBoolProp*)pPropList->GetProp("FastLightObjects")) && pBoolProp->m_Type == PT_BOOL)
 			{
 				pLight->m_bLightGrid = (pBoolProp->m_Value) ? true : false;
+			}
+
+			if((pRealProp = (CRealProp*)pPropList->GetProp("ObjectBrightScale")) && pRealProp->m_Type == PT_REAL)
+			{
+				pLight->m_fObjectBrightScale = LTMAX(pRealProp->m_Value, 0.0f);
 			}
 
 			if((pRealProp = (CRealProp*)pPropList->GetProp("FOV")) && pRealProp->m_Type == PT_REAL)
@@ -2689,11 +3394,17 @@ void CLightMapMaker::GetLightDefs()
 			pLight->m_InnerColor *= fBrightScale;
 
 			// finalize lighting attenuation constants
-			pLight->m_A = AttCoefs.x * powf( pLight->m_MaxDist, AttExps.x );
-			pLight->m_B = AttCoefs.y * powf( pLight->m_MaxDist, AttExps.y );
-			pLight->m_C = AttCoefs.z * powf( pLight->m_MaxDist, AttExps.z );
+			pLight->m_MaxDist = LTMAX(pLight->m_MaxDist, 0.0f);
+			pLight->m_A = AttCoefs.x * SafePowAtten(pLight->m_MaxDist, AttExps.x);
+			pLight->m_B = AttCoefs.y * SafePowAtten(pLight->m_MaxDist, AttExps.y);
+			pLight->m_C = AttCoefs.z * SafePowAtten(pLight->m_MaxDist, AttExps.z);
 			
 			pLight->m_MaxDistSqr = pLight->m_MaxDist * pLight->m_MaxDist;
+
+			if(!bLightObjects)
+			{
+				pLight->m_bLightGrid = false;
+			}
 		}
 		else if((strcmp(pObject->GetClassName(), "StaticSunLight") == 0) && !m_pCurLightGroup)
 		{
@@ -2722,7 +3433,7 @@ void CLightMapMaker::GetLightDefs()
 }
 
 
-bool CLightMapMaker::ShouldBlockLight(CPreWorld *pWorld)
+bool CLightMapMaker::ShouldBlockLight(const CPreWorld *pWorld) const
 {
 	uint32 i;
 	CBaseEditObj *pObj;
@@ -2859,36 +3570,35 @@ void CLightMapMaker::DownSample( CFullLightMap *pIn, CFullLightMap *pOut )
 
 bool CLightMapMaker::ConvertMap( CFullLightMap *pIn, CPreLightMap *pOut )
 {
-	uint32 u, v;
-	PVector *pCurIn;
-	LM_DATA *pCurOut;
-	LM_DATA tempData[LIGHTMAP_MAX_DATA_SIZE];
-
-
-	if(pIn->m_Width > LIGHTMAP_MAX_PIXELS_I || pIn->m_Height > LIGHTMAP_MAX_PIXELS_I)
+	if(!pIn || !pOut ||
+		pIn->m_Width == 0 || pIn->m_Height == 0 ||
+		pIn->m_Width > LIGHTMAP_MAX_PIXELS_I || pIn->m_Height > LIGHTMAP_MAX_PIXELS_I ||
+		(uint32)pIn->m_Map.GetSize() < (pIn->m_Width * pIn->m_Height))
 	{
 		ASSERT(false);
 		return false;
 	}
 
+	std::vector<LM_DATA> tempData((size_t)pIn->m_Width * (size_t)pIn->m_Height * 3u);
+
 	// Convert the values.
-	pCurOut = tempData;
-	pCurIn = pIn->m_Map.GetArray();
-	for(v=0; v < pIn->m_Height; v++)
+	LM_DATA *pCurOut = &tempData[0];
+	PVector *pCurIn = pIn->m_Map.GetArray();
+	for(uint32 v=0; v < pIn->m_Height; v++)
 	{
-		for(u=0; u < pIn->m_Width; u++)
+		for(uint32 u=0; u < pIn->m_Width; u++)
 		{
 			//convert the vector into a RGB888 in bytes
-			pCurOut[0] = (LM_DATA)pCurIn->x;
-			pCurOut[1] = (LM_DATA)pCurIn->y;
-			pCurOut[2] = (LM_DATA)pCurIn->z;
+			pCurOut[0] = (LM_DATA)LTCLAMP(pCurIn->x, 0.0f, 255.0f);
+			pCurOut[1] = (LM_DATA)LTCLAMP(pCurIn->y, 0.0f, 255.0f);
+			pCurOut[2] = (LM_DATA)LTCLAMP(pCurIn->z, 0.0f, 255.0f);
 			pCurOut += 3;
 
 			pCurIn++;
 		}
 	}
 
-	return pOut->Compress(pIn->m_Width, pIn->m_Height, tempData);
+	return pOut->Compress(pIn->m_Width, pIn->m_Height, &tempData[0]);
 }
 
 bool CLightMapMaker::RemoveExcessPolies()
@@ -3095,31 +3805,28 @@ float GetPolyArea(const CPrePoly *pPoly)
 
 LTVector CLightMapMaker::CalcGridPointAmbient(const LTVector &vPos)
 {
-	// Find the closest polygon (well, roughly anyway...)
-	const CPrePoly *pClosestPoly = 0;
-	float fClosestDist = m_cPolyTree_World.GetClosestPoly(vPos, &pClosestPoly);
-	if (!pClosestPoly)
+	// Find the exact closest polygon and actual surface distance for volumetric sampling
+	SClosestPolyHit cHit;
+	if (!m_cPolyTree_World.GetClosestPolyEx(vPos, &cHit) || !cHit.m_pPoly || !cHit.m_pPoly->GetSurface())
 		return LTVector(0.0f, 0.0f, 0.0f);
+
+	const uint8* pPolyAmbient = cHit.m_pPoly->GetSurface()->m_Ambient;
 
 	// If not doing full ambient calc, use that ambient value
 	if (!g_pGlobs->m_bVolumetricAmbient)
-	{
-		const uint8* pPolyAmbient = pClosestPoly->GetSurface()->m_Ambient;
 		return LTVector(pPolyAmbient[0], pPolyAmbient[1], pPolyAmbient[2]);
-	}
 
-	// Guess on a good distance to select polygons from
-		// (Allow user control, default to 2.0)
-		// NYI
-	float fAmbientVolume = fClosestDist * 2.0f;
+	// Use true distance to closest surface (not center + bounding radius) to prevent cross-room bleed
+	const float fActualDist = sqrtf(LTMAX(cHit.m_fMinDistSqr, 0.0f));
+	const float fAmbientVolume = fActualDist * 2.0f;
 
 	float fTotalArea = 0.0f;
 	float fAmbR = 0.0f, fAmbG = 0.0f, fAmbB = 0.0f;
 	m_AmbientBVH.CalcVolumetricAmbient(vPos.x, vPos.y, vPos.z, fAmbientVolume, fTotalArea, fAmbR, fAmbG, fAmbB);
 
-	// Return the result
-	if (fTotalArea == 0.0f)
-		return LTVector(0.0f, 0.0f, 0.0f);
+	// Return the result (fall back to closest polygon ambient if no surface faces the sample point)
+	if (fTotalArea <= 0.0f)
+		return LTVector(pPolyAmbient[0], pPolyAmbient[1], pPolyAmbient[2]);
 	
 	return LTVector(fAmbR, fAmbG, fAmbB) / fTotalArea;
 }
@@ -3138,8 +3845,8 @@ PVector CLightMapMaker::LightGridPoint( const PVector& vPos, bool bClipLight, bo
         //get the light.
         CLightDef *pLight = m_LightDefs[nCurrLight];
 
-		//make sure that this light lights the grid
-		if(!pLight->m_bLightGrid)
+		//make sure that this light lights the grid with positive object scale
+		if(!pLight->m_bLightGrid || pLight->m_fObjectBrightScale <= 0.0f)
 		{
 			//doesn't light grid, don't consider it
 			continue;
@@ -3201,9 +3908,11 @@ PVector CLightMapMaker::LightDirectionalPoint(	const PVector& vIntersectPos, con
 		{
 			LTVector vPtToLight = pLight->m_Pos - vSamplePos;
 			float fPtToLightMag = vPtToLight.Mag();
-			vPtToLight /= fPtToLightMag;
-			if (fLightPenScale < fPtToLightMag)
+			if (fPtToLightMag > 1e-6f && fLightPenScale < fPtToLightMag)
+			{
+				vPtToLight /= fPtToLightMag;
 				vAdjSamplePos += vPtToLight * fLightPenScale;
+			}
 		}
 
 		if(DoesLightHit(pLight, vAdjSamplePos, bClipLight, pStack))
@@ -3247,11 +3956,11 @@ bool CLightMapMaker::DoesLightHit(const CLightDef* pLight, const PVector& vPos, 
 	}
 
 	//if this is a directional light, we can also do FOV culling here
-	if(pLight->m_bDirectional)
+	if(pLight->m_bDirectional && fOriginalDist > 1e-10f)
 	{
 		//we can dot the lights direction with the direction to
 		//the point, and do a test
-		vToLight.Normalize();
+		vToLight /= sqrtf(fOriginalDist);
 
 		if(pLight->m_Direction.Dot(-vToLight) < pLight->GetCosFOV())
 		{
@@ -3293,13 +4002,14 @@ static void GetContribution(LTVector* pvColors, LTVector* pvSamples,
 		float fXPos = fabsf(pvSamples[nCurrSample].x + fXOff);
 		float fYPos = fabsf(pvSamples[nCurrSample].y + fYOff);
 
-		//calculate the weight of this point
-		float fWeight = (1 - LTMAX(fXPos, fYPos));
-		fWeight = pvSamples[nCurrSample].z;
-		
-		//factor in the color contribution
-		vColor += pvColors[nCurrSample] * fWeight;
-		fTotalWeight += fWeight;
+		//calculate the tent weight of this point within [-1, 1] x [-1, 1]
+		float fWeight = LTMAX(0.0f, 1.0f - LTMAX(fXPos, fYPos)) * pvSamples[nCurrSample].z;
+		if(fWeight > 0.0f)
+		{
+			//factor in the color contribution
+			vColor += pvColors[nCurrSample] * fWeight;
+			fTotalWeight += fWeight;
+		}
 	}
 }
 
@@ -3320,9 +4030,7 @@ bool CLightMapMaker::FinishLightMap(uint32 nPolyIndex, CFullLightMap* pLightMap)
     CPreLightMap *pOutputLM = m_pCurFrame->m_PolyMaps[nPolyIndex];
 
     //make our output lightmap.
-    ConvertMap(pLightMap, pOutputLM);
-
-	return true;
+    return ConvertMap(pLightMap, pOutputLM);
 }
 
 bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSamples, 
@@ -3558,21 +4266,33 @@ void CLightMapMaker::BuildAmbientBVH()
 {
 	std::vector<SGpuAmbientPoly> ambPolys;
 	std::vector<SGpuVec4> ambVerts;
+	static const uint32 k_nSkipSurfFlags =
+		SURF_INVISIBLE | SURF_SKY | SURF_NONEXISTENT |
+		SURF_VISBLOCKER | SURF_PHYSICSBLOCKER | SURF_PARTICLEBLOCKER | SURF_RBSPLITTER;
+
 	if (m_pWorld)
 	{
 		for (uint32 iModel = 0; iModel < m_pWorld->m_WorldModels.GetSize(); ++iModel)
 		{
 			CPreWorld *pModel = m_pWorld->m_WorldModels[iModel];
-			if (!pModel)
+			if (!pModel || (pModel->m_WorldInfoFlags & WIF_VISBSP))
+				continue;
+
+			const bool bPhys = (pModel->m_WorldInfoFlags & WIF_PHYSICSBSP) != 0;
+			if (!bPhys && !ShouldBlockLight(pModel))
 				continue;
 
 			for (GPOS pos = pModel->m_Polies; pos; )
 			{
 				const CPrePoly *pPoly = pModel->m_Polies.GetNext(pos);
-				if (!pPoly || pPoly->NumVerts() < 3)
+				if (!pPoly || pPoly->NumVerts() < 3 || !pPoly->GetSurface() || !pPoly->GetPlane())
 					continue;
-				// Unsplit brush polies (including PP_PHYSICSONLY) already represent the full surface area once.
-				if (pPoly->GetPPFlags() & PP_LM_SPLIT)
+				// Unsplit visible static brush polies represent each surface area once cleanly.
+				if (pPoly->GetPPFlags() & (PP_LM_SPLIT | PP_PHYSICSONLY))
+					continue;
+				if (pPoly->GetSurfaceFlags() & k_nSkipSurfFlags)
+					continue;
+				if ((pPoly->GetSurfaceFlags() & SURF_CLIPLIGHT) == 0)
 					continue;
 
 				SGpuAmbientPoly ap;
@@ -3642,38 +4362,276 @@ void CLightMapMaker::InitGPUBaker(const PrePolyArray &polyList)
 	std::vector<SGpuClosestTreeNode> closestNodes(srcNodes.size());
 	for (size_t i = 0; i < srcNodes.size(); ++i)
 	{
+		const CAABB &cSubBounds = srcNodes[i].m_cSubtreeBounds;
+		closestNodes[i].minX = cSubBounds.m_vMin.x;
+		closestNodes[i].minY = cSubBounds.m_vMin.y;
+		closestNodes[i].minZ = cSubBounds.m_vMin.z;
 		closestNodes[i].firstPoly = srcNodes[i].m_nFirstPoly;
+		closestNodes[i].maxX = cSubBounds.m_vMax.x;
+		closestNodes[i].maxY = cSubBounds.m_vMax.y;
+		closestNodes[i].maxZ = cSubBounds.m_vMax.z;
 		closestNodes[i].polyCount = srcNodes[i].m_nPolyCount;
 		closestNodes[i].leftNode = srcNodes[i].m_nLeftNode;
-		closestNodes[i].pad = 0;
+		closestNodes[i].pad0 = 0;
+		closestNodes[i].pad1 = 0;
+		closestNodes[i].pad2 = 0;
 	}
 
 	const std::vector<CLMPoly> &srcPolys = m_cPolyTree_World.GetPolys();
 	std::vector<SGpuClosestPoly> closestPolys(srcPolys.size());
 	for (size_t i = 0; i < srcPolys.size(); ++i)
 	{
-		const CPrePoly *pPre = srcPolys[i].GetPrePoly();
-		if (pPre)
+		const CLMPoly &cPoly = srcPolys[i];
+		const CAABB &cVertBounds = cPoly.GetVertBounds();
+		const LTVector &vCenter = cPoly.GetCenter();
+		closestPolys[i].minX = cVertBounds.m_vMin.x;
+		closestPolys[i].minY = cVertBounds.m_vMin.y;
+		closestPolys[i].minZ = cVertBounds.m_vMin.z;
+		closestPolys[i].radius = cPoly.GetRadius();
+		closestPolys[i].maxX = cVertBounds.m_vMax.x;
+		closestPolys[i].maxY = cVertBounds.m_vMax.y;
+		closestPolys[i].maxZ = cVertBounds.m_vMax.z;
+		closestPolys[i].firstVert = cPoly.GetFirstVert();
+		closestPolys[i].cx = vCenter.x;
+		closestPolys[i].cy = vCenter.y;
+		closestPolys[i].cz = vCenter.z;
+		closestPolys[i].numVerts = cPoly.GetNumVerts();
+
+		const CPrePoly *pPre = cPoly.GetPrePoly();
+		if (pPre && pPre->GetSurface())
 		{
-			closestPolys[i].cx = pPre->GetCenter().x;
-			closestPolys[i].cy = pPre->GetCenter().y;
-			closestPolys[i].cz = pPre->GetCenter().z;
-			closestPolys[i].radius = pPre->GetRadius();
 			closestPolys[i].ambR = (float)pPre->GetSurface()->m_Ambient[0];
 			closestPolys[i].ambG = (float)pPre->GetSurface()->m_Ambient[1];
 			closestPolys[i].ambB = (float)pPre->GetSurface()->m_Ambient[2];
 		}
 		else
 		{
-			memset(&closestPolys[i], 0, sizeof(SGpuClosestPoly));
+			closestPolys[i].ambR = 0.0f;
+			closestPolys[i].ambG = 0.0f;
+			closestPolys[i].ambB = 0.0f;
 		}
 		closestPolys[i].pad = 0;
+		if (cPoly.HasPlane())
+		{
+			const LTPlane &cPlane = cPoly.GetPlane();
+			closestPolys[i].normX = cPlane.m_Normal.x;
+			closestPolys[i].normY = cPlane.m_Normal.y;
+			closestPolys[i].normZ = cPlane.m_Normal.z;
+			closestPolys[i].planeDist = cPlane.m_Dist;
+		}
+		else
+		{
+			closestPolys[i].normX = 0.0f;
+			closestPolys[i].normY = 1.0f;
+			closestPolys[i].normZ = 0.0f;
+			closestPolys[i].planeDist = 0.0f;
+		}
+	}
+
+	const std::vector<LTVector> &srcVerts = m_cPolyTree_World.GetPolyVerts();
+	std::vector<SGpuVec4> closestVerts(srcVerts.size());
+	for (size_t i = 0; i < srcVerts.size(); ++i)
+	{
+		closestVerts[i].x = srcVerts[i].x;
+		closestVerts[i].y = srcVerts[i].y;
+		closestVerts[i].z = srcVerts[i].z;
+		closestVerts[i].w = 0.0f;
 	}
 
 	std::string statusMsg;
-	m_GPUBaker.Init(sceneTris, m_AmbientBVH, closestMin, closestMax, closestNodes, closestPolys, statusMsg);
+	if (m_GPUBaker.Init(sceneTris, m_AmbientBVH, closestMin, closestMax, closestNodes, closestPolys, closestVerts, statusMsg))
+	{
+		if (!m_GPUBaker.UploadSolidBSP(m_aLightSolidWorlds, m_aLightSolidNodes))
+			DrawStatusText(eST_Warning, "GPU solid BSP upload failed (%s); sample prep will use CPU", m_GPUBaker.GetLastError().c_str());
+	}
 	if (!statusMsg.empty())
 		DrawStatusText(eST_Normal, "%s", statusMsg.c_str());
+}
+
+static void AppendFlattenedSolidWorld(
+	const CPreWorld *pTreeWorld,
+	const LTVector &vBoundsMin,
+	const LTVector &vBoundsMax,
+	bool bCheckAABB,
+	std::vector<SGpuSolidWorld> &outWorlds,
+	std::vector<SGpuSolidBSPNode> &outNodes)
+{
+	if (!pTreeWorld || !IsValidNode(pTreeWorld->m_RootNode))
+		return;
+
+	std::unordered_map<const CNode*, uint32_t> nodeMap;
+	std::vector< std::pair<const CNode*, uint32_t> > workStack;
+
+	auto EncodeNode = [&](const CNode *pNode) -> uint32_t
+	{
+		if (pNode == NODE_OUT)
+			return k_nGpuBspOut;
+		if (!IsValidNode(const_cast<CNode*>(pNode)))
+			return k_nGpuBspIn;
+
+		auto it = nodeMap.find(pNode);
+		if (it != nodeMap.end())
+			return it->second;
+
+		const uint32_t newIdx = (uint32_t)outNodes.size();
+		SGpuSolidBSPNode bn;
+		bn.nx = pNode->Normal().x;
+		bn.ny = pNode->Normal().y;
+		bn.nz = pNode->Normal().z;
+		bn.dist = pNode->Dist();
+		bn.frontChild = k_nGpuBspIn;
+		bn.backChild = k_nGpuBspIn;
+		bn.pad0 = bn.pad1 = 0;
+		outNodes.push_back(bn);
+		nodeMap.insert(std::make_pair(pNode, newIdx));
+		workStack.push_back(std::make_pair(pNode, newIdx));
+		return newIdx;
+	};
+
+	const uint32_t rootIdx = EncodeNode(pTreeWorld->m_RootNode);
+	while (!workStack.empty())
+	{
+		const CNode *pCur = workStack.back().first;
+		const uint32_t idx = workStack.back().second;
+		workStack.pop_back();
+
+		const uint32_t frontIdx = EncodeNode(pCur->m_Sides[FrontSide]);
+		const uint32_t backIdx = EncodeNode(pCur->m_Sides[BackSide]);
+		outNodes[idx].frontChild = frontIdx;
+		outNodes[idx].backChild = backIdx;
+	}
+
+	SGpuSolidWorld sw;
+	sw.minX = vBoundsMin.x;
+	sw.minY = vBoundsMin.y;
+	sw.minZ = vBoundsMin.z;
+	sw.rootNode = rootIdx;
+	sw.maxX = vBoundsMax.x;
+	sw.maxY = vBoundsMax.y;
+	sw.maxZ = vBoundsMax.z;
+	sw.bCheckAABB = bCheckAABB ? 1u : 0u;
+	outWorlds.push_back(sw);
+}
+
+void CLightMapMaker::BuildLightSolidBSP()
+{
+	m_aLightSolidWorlds.clear();
+	m_aLightSolidNodes.clear();
+	if (!m_pWorld)
+		return;
+
+	static const uint32 k_nNonBspFlags =
+		SURF_VISBLOCKER | SURF_NONEXISTENT | SURF_PHYSICSBLOCKER | SURF_PARTICLEBLOCKER;
+
+	for (uint32 iWorld = 0; iWorld < m_pWorld->m_WorldModels.GetSize(); ++iWorld)
+	{
+		CPreWorld *pWorld = m_pWorld->m_WorldModels[iWorld];
+		if (!pWorld || (pWorld->m_WorldInfoFlags & WIF_VISBSP))
+			continue;
+		if (!IsValidNode(pWorld->m_RootNode))
+			continue;
+
+		const bool bPhys = (pWorld->m_WorldInfoFlags & WIF_PHYSICSBSP) != 0;
+		if (!bPhys && !ShouldBlockLight(pWorld))
+			continue;
+
+		bool bHasNonClipLight = false;
+		std::vector<CPrePoly*> clipPolies;
+		for (GPOS pos = pWorld->m_Polies; pos; )
+		{
+			CPrePoly *pPoly = pWorld->m_Polies.GetNext(pos);
+			if (!pPoly || pPoly->NumVerts() < 3 || !pPoly->GetSurface() || !pPoly->GetPlane())
+				continue;
+			if (pPoly->GetPPFlags() & PP_LM_SPLIT)
+				continue;
+			const uint32 nFlags = pPoly->GetSurfaceFlags();
+			if (nFlags & k_nNonBspFlags)
+				continue;
+			if (nFlags & SURF_CLIPLIGHT)
+				clipPolies.push_back(pPoly);
+			else
+				bHasNonClipLight = true;
+		}
+
+		// World model contains no light-clipping geometry at all -> never treat as light solid.
+		if (clipPolies.empty())
+			continue;
+
+		// Fast path: every BSP-active surface already clips light, reuse existing BSP nodes directly.
+		if (!bHasNonClipLight)
+		{
+			AppendFlattenedSolidWorld(
+				pWorld, pWorld->m_PosMin, pWorld->m_PosMax, !bPhys,
+				m_aLightSolidWorlds, m_aLightSolidNodes);
+			continue;
+		}
+
+		// Mixed ClipLight=TRUE / ClipLight=FALSE geometry: build a solid BSP over SURF_CLIPLIGHT
+		// polies only so LightGrid points inside ClipLight=FALSE brushes are never blocked.
+		CPreWorld lightSolidWorld(m_pWorld);
+		lightSolidWorld.m_WorldInfoFlags = 0;
+
+		const bool bHasWorldPoints = (pWorld->m_Points.GetSize() > 0);
+		bool bCloneOK = true;
+		for (size_t iPoly = 0; iPoly < clipPolies.size(); ++iPoly)
+		{
+			CPrePoly *pSrc = clipPolies[iPoly];
+			CPrePoly *pClone = pSrc->Clone();
+			if (!pClone)
+			{
+				bCloneOK = false;
+				break;
+			}
+			pClone->m_pOriginalBrushPoly = NULL;
+			pClone->m_pReplacement = NULL;
+			for (uint32 v = 0; v < pClone->NumVerts(); ++v)
+			{
+				pClone->Pt(v) = (bHasWorldPoints && pSrc->Index(v) < pWorld->m_Points.GetSize())
+					? pWorld->PolyPt(pSrc, v)
+					: pSrc->Pt(v);
+			}
+			pClone->FlushCenter();
+			lightSolidWorld.m_Polies.Append(pClone);
+		}
+
+		bool bBuilt = false;
+		if (bCloneOK)
+		{
+			struct SMakingWorldModelGuard
+			{
+				CProcessorGlobs *pGlobs;
+				bool bSaved;
+				explicit SMakingWorldModelGuard(CProcessorGlobs *g) : pGlobs(g), bSaved(g ? g->m_bMakingWorldModel : false)
+				{
+					if (pGlobs) pGlobs->m_bMakingWorldModel = true;
+				}
+				~SMakingWorldModelGuard()
+				{
+					if (pGlobs) pGlobs->m_bMakingWorldModel = bSaved;
+				}
+			} wmGuard(g_pGlobs);
+
+			CBspGen bspGen;
+			CBspGenOptions opts;
+			opts.m_pWorld = &lightSolidWorld;
+			opts.m_bPostProcess = false;
+			opts.m_nThreadsToUse = 0;
+			bBuilt = bspGen.GenerateBspTree(&opts) && IsValidNode(lightSolidWorld.m_RootNode);
+		}
+
+		if (bBuilt)
+		{
+			AppendFlattenedSolidWorld(
+				&lightSolidWorld, pWorld->m_PosMin, pWorld->m_PosMax, !bPhys,
+				m_aLightSolidWorlds, m_aLightSolidNodes);
+		}
+		else
+		{
+			AppendFlattenedSolidWorld(
+				pWorld, pWorld->m_PosMin, pWorld->m_PosMax, !bPhys,
+				m_aLightSolidWorlds, m_aLightSolidNodes);
+		}
+	}
 }
 
 void CLightMapMaker::BuildGPULights(bool bOnlyGrid, std::vector<SGpuLight> &outLights) const
@@ -3685,7 +4643,7 @@ void CLightMapMaker::BuildGPULights(bool bOnlyGrid, std::vector<SGpuLight> &outL
 		const CLightDef *pLight = m_LightDefs[i];
 		if (!pLight)
 			continue;
-		if (bOnlyGrid && !pLight->m_bLightGrid)
+		if (bOnlyGrid && (!pLight->m_bLightGrid || pLight->m_fObjectBrightScale <= 0.0f))
 			continue;
 
 		SGpuLight gl;
@@ -3729,34 +4687,53 @@ uint32 CLightMapMaker::CalcLightIndicesTouchingPoly(
 
 bool CLightMapMaker::CreateLightGridGPU(const LightTable &Dims, PVector **pTable, bool bAmbient)
 {
-	const uint32 nTotalPoints = Dims.m_LookupSize[0] * Dims.m_LookupSize[1] * Dims.m_LookupSize[2];
+	uint32 nTotalPoints = 0;
+	if (!CalcSafeGridTotalPoints(Dims, nTotalPoints))
+		return false;
 	if (nTotalPoints == 0)
 		return true;
 
 	std::vector<SGpuLight> gridLights;
 	BuildGPULights(true, gridLights);
 
-	std::vector<float> rgbFloats((size_t)nTotalPoints * 3);
 	const float lookupStart[3] = { Dims.m_LookupStart.x, Dims.m_LookupStart.y, Dims.m_LookupStart.z };
 	const float blockSize[3] = { (float)Dims.m_BlockSize.x, (float)Dims.m_BlockSize.y, (float)Dims.m_BlockSize.z };
 	const uint32_t lookupSize[3] = { Dims.m_LookupSize[0], Dims.m_LookupSize[1], Dims.m_LookupSize[2] };
 	const float ambientLight[3] = { m_AmbientLight.x, m_AmbientLight.y, m_AmbientLight.z };
 
-	if (!m_GPUBaker.ComputeLightGrid(
-		lookupStart, blockSize, lookupSize, ambientLight,
-		m_bClipLight, bAmbient, (g_pGlobs && g_pGlobs->m_bVolumetricAmbient),
-		gridLights, rgbFloats.data()))
-	{
-		return false;
-	}
+	const float *pSamplePositionsXYZ =
+		(m_aGridSamplePosFloats.size() == (size_t)nTotalPoints * 3) ? m_aGridSamplePosFloats.data() : NULL;
 
 	PVector *pLocal = new PVector[Dims.m_FullLookupSize];
 	if (!pLocal)
 		return false;
 
-	for (uint32 i = 0; i < nTotalPoints; ++i)
+	if (sizeof(PVector) == sizeof(float) * 3)
 	{
-		pLocal[i].Init(rgbFloats[(size_t)i * 3 + 0], rgbFloats[(size_t)i * 3 + 1], rgbFloats[(size_t)i * 3 + 2]);
+		if (!m_GPUBaker.ComputeLightGrid(
+			lookupStart, blockSize, lookupSize, ambientLight,
+			m_bClipLight, bAmbient, (g_pGlobs && g_pGlobs->m_bVolumetricAmbient),
+			gridLights, reinterpret_cast<float*>(pLocal), pSamplePositionsXYZ))
+		{
+			delete[] pLocal;
+			return false;
+		}
+	}
+	else
+	{
+		std::vector<float> rgbFloats((size_t)nTotalPoints * 3);
+		if (!m_GPUBaker.ComputeLightGrid(
+			lookupStart, blockSize, lookupSize, ambientLight,
+			m_bClipLight, bAmbient, (g_pGlobs && g_pGlobs->m_bVolumetricAmbient),
+			gridLights, rgbFloats.data(), pSamplePositionsXYZ))
+		{
+			delete[] pLocal;
+			return false;
+		}
+		for (uint32 i = 0; i < nTotalPoints; ++i)
+		{
+			pLocal[i].Init(rgbFloats[(size_t)i * 3 + 0], rgbFloats[(size_t)i * 3 + 1], rgbFloats[(size_t)i * 3 + 2]);
+		}
 	}
 
 	*pTable = pLocal;
@@ -3782,6 +4759,7 @@ namespace
 		const std::vector<SBatchPolyMeta> *pMeta;
 		const std::vector<SGpuVec4> *pCellColors;
 		bool bSuperSample;
+		float invSuperSampleWeight;
 		uint32 nextIdx;
 		void *pCS;
 	};
@@ -3806,7 +4784,7 @@ void CLightMapMaker::BatchFinishCB(void *pUser)
 		const SBatchPolyMeta &meta = (*pState->pMeta)[idx];
 		workerLM.SetSize(meta.lmWidth, meta.lmHeight);
 
-		const SGpuVec4 *pCells = &(*pState->pCellColors)[meta.cellOffset];
+		const SGpuVec4 *pCells = &(*pState->pCellColors)[pState->bSuperSample ? (meta.cellOffset * 4u) : meta.cellOffset];
 		PVector *pOut = workerLM.m_Map.GetArray();
 
 		for (uint32 y = 0; y < meta.lmHeight; ++y)
@@ -3815,14 +4793,15 @@ void CLightMapMaker::BatchFinishCB(void *pUser)
 			{
 				if (pState->bSuperSample)
 				{
-					const SGpuVec4 &c00 = pCells[y * meta.gridW + x];
-					const SGpuVec4 &c10 = pCells[y * meta.gridW + (x + 1)];
-					const SGpuVec4 &c01 = pCells[(y + 1) * meta.gridW + x];
-					const SGpuVec4 &c11 = pCells[(y + 1) * meta.gridW + (x + 1)];
+					const SGpuVec4 &c00 = pCells[((y * meta.gridW + x) * 4u) + 3u];
+					const SGpuVec4 &c10 = pCells[((y * meta.gridW + (x + 1)) * 4u) + 2u];
+					const SGpuVec4 &c01 = pCells[(((y + 1) * meta.gridW + x) * 4u) + 1u];
+					const SGpuVec4 &c11 = pCells[(((y + 1) * meta.gridW + (x + 1)) * 4u) + 0u];
+					const float invW = pState->invSuperSampleWeight;
 					pOut[y * meta.lmWidth + x].Init(
-						meta.fillColor.x + 0.25f * (c00.x + c10.x + c01.x + c11.x),
-						meta.fillColor.y + 0.25f * (c00.y + c10.y + c01.y + c11.y),
-						meta.fillColor.z + 0.25f * (c00.z + c10.z + c01.z + c11.z));
+						meta.fillColor.x + invW * (c00.x + c10.x + c01.x + c11.x),
+						meta.fillColor.y + invW * (c00.y + c10.y + c01.y + c11.y),
+						meta.fillColor.z + invW * (c00.z + c10.z + c01.z + c11.z));
 				}
 				else
 				{
@@ -3881,8 +4860,25 @@ bool CLightMapMaker::CalculateLightFrameGPU()
 	const float sunDir[3] = { m_SunLightDir.x, m_SunLightDir.y, m_SunLightDir.z };
 	const float sunColor[3] = { m_SunLightInner.x, m_SunLightInner.y, m_SunLightInner.z };
 
+	float totalTentWeight = 0.0f;
+	if (bSuperSample)
+	{
+		for (size_t i = 0; i < filterSamples.size(); ++i)
+		{
+			const float sx = filterSamples[i].x;
+			const float sy = filterSamples[i].y;
+			const float sz = filterSamples[i].z;
+			const float w0 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx),        fabsf(sy)))        * sz;
+			const float w1 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx - 1.0f), fabsf(sy)))        * sz;
+			const float w2 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx),        fabsf(sy - 1.0f))) * sz;
+			const float w3 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx - 1.0f), fabsf(sy - 1.0f))) * sz;
+			totalTentWeight += (w0 + w1 + w2 + w3);
+		}
+	}
+	const float invSuperSampleWeight = (totalTentWeight > 0.0f) ? (1.0f / totalTentWeight) : 0.0f;
+
 	const uint32 k_nMaxBatchPolies = 2048;
-	const uint32 k_nMaxBatchCells = 524288;
+	const uint32 k_nMaxBatchCells = bSuperSample ? 131072u : 524288u;
 	const uint32 k_nMaxBatchEdgePolys = 524288;
 	const uint32 k_nMaxBatchEdgePlanes = 1048576;
 
@@ -3910,7 +4906,7 @@ bool CLightMapMaker::CalculateLightFrameGPU()
 		if (!m_GPUBaker.ComputeLightmapBatch(
 			sunDir, m_fSunRayLength, sunColor, m_SunLightBrightScale,
 			g_pGlobs->m_fLMSampleExtrude, filterSamples, jobs,
-			polyLightIndices, edgePolys, edgePlanes, totalCells, outCellColors))
+			polyLightIndices, edgePolys, edgePlanes, totalCells, outCellColors, bSuperSample))
 		{
 			return false;
 		}
@@ -3920,6 +4916,7 @@ bool CLightMapMaker::CalculateLightFrameGPU()
 		finState.pMeta = &batchMeta;
 		finState.pCellColors = &outCellColors;
 		finState.bSuperSample = bSuperSample;
+		finState.invSuperSampleWeight = invSuperSampleWeight;
 		finState.nextIdx = 0;
 		finState.pCS = m_ThreadCS;
 

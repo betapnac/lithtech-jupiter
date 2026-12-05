@@ -705,6 +705,12 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 	//free any old BSP
 	FreeBSP();
 
+	//sanity check
+	if(PolyList.GetSize() == 0)
+	{
+		return false;
+	}
+
 	//first create our list to hold our internal polygons
 	m_ppPolyList = new CLightBSPPoly* [PolyList.GetSize()];
 
@@ -714,6 +720,7 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 	}
 
 	m_nNumPolies = PolyList.GetSize();
+	memset(m_ppPolyList, 0, sizeof(CLightBSPPoly*) * m_nNumPolies);
 
 	//we want to run through all polygons and ensure that they have their
 	//bounding spheres up to date
@@ -724,16 +731,21 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 
 		//create our polygon
 		m_ppPolyList[nCurrPoly] = AllocateBSPPoly(PolyList[nCurrPoly]);
-	}
-
-	//sanity check
-	if(PolyList.GetSize() == 0)
-	{
-		return false;
+		if(!m_ppPolyList[nCurrPoly])
+		{
+			FreeBSP();
+			return false;
+		}
 	}
 
 	//now we need to build the tree
-	return RecursivelyBuildBSP(&m_pHead, PolyList, m_ppPolyList);
+	if(!RecursivelyBuildBSP(&m_pHead, PolyList, m_ppPolyList))
+	{
+		FreeBSP();
+		return false;
+	}
+
+	return true;
 }
 
 //---------------------------------------------------------------------------------------------
@@ -797,7 +809,10 @@ static inline CLightBSPPoly* CheckHitNode(CLightBSPNode* pNode, const PVector& v
 bool CLightingBSP::IntersectSegment(const PVector& vSegStart, const PVector& vSegEnd, 
 									CLightBSPStack* pStack, CIntersectInfo* pInfo) const
 {
-	ASSERT(pStack);
+	if(!m_pHead || !pStack)
+	{
+		return false;
+	}
 
 	uint32 nStackOff = 0;
 
@@ -853,7 +868,11 @@ bool CLightingBSP::IntersectSegment(const PVector& vSegStart, const PVector& vSe
 			}
 
 			//calculate the new working endpoint
-			vEnd = vStart + (vEnd - vStart) * -fStartDot / (fEndDot - fStartDot);
+			const PReal fDotDiff = fEndDot - fStartDot;
+			const PReal fIntersectT = (fabsf(fDotDiff) > 1e-12f)
+				? LTCLAMP(-fStartDot / fDotDiff, (PReal)0.0, (PReal)1.0)
+				: (PReal)0.0;
+			vEnd = vStart + (vEnd - vStart) * fIntersectT;
 
 			//next stack item
 			nStackOff++;

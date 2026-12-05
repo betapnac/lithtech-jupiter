@@ -399,14 +399,22 @@ static void LightGrid_OutputSpan(uint32 iPass, bool bRun, uint32 nLength, uint8*
 // Note: make sure our runs and span's don't cross an x-boundry (so we can store in mem compressed and quick lookup)...
 static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 Z, CAbstractIO &file)
 {
-	if (!pInData) { return false; }			// Basic error checking...
+	if (!pInData || X == 0 || Y == 0 || Z == 0) { return false; }			// Basic error checking...
+
+	const uint64 nXY = (uint64)X * (uint64)Y;
+	const uint64 nXYZ = nXY * (uint64)Z;
+	static const uint64 k_nMaxPackSamples = (0xFFFFFFFFULL / 3ULL) - 1ULL;
+	if (nXY > k_nMaxPackSamples || nXYZ > k_nMaxPackSamples)
+	{
+		return false;
+	}
 
 	// Do it twice - first time just figure out the size...
 	uint32 outLen = 0;
 	for (uint32 iPass = 0; iPass < 2; ++iPass) {
 		if (iPass) file.Write(&outLen,sizeof(uint32));
 
-		uint32 nBufferLen	= X * Y * Z * 3;	// Number of bytes in the input buffer
+		uint32 nBufferLen	= (uint32)(nXYZ * 3u);	// Number of bytes in the input buffer
 		bool   bInRun		= false;			// Flag indicating if we are in a run
 		uint32 nSpanLen		= 0;				// The span, whether it be run, or raw data
 
@@ -439,7 +447,8 @@ static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 
 				++nSpanLen; }
 
 			if (nSpanLen > 0 && (nSpanLen > 127 || (x-nSpanLen == 0))) {	// Check to see if we have to output a span (and if so, output it)...
-				LightGrid_OutputSpan(iPass,false, nSpanLen, &pInData[nCurrPel - nSpanLen * 3], file, &outLen);
+				// nCurrPel has already been added to nSpanLen, so the span starts (nSpanLen - 1) pixels earlier.
+				LightGrid_OutputSpan(iPass,false, nSpanLen, &pInData[nCurrPel - (nSpanLen - 1) * 3], file, &outLen);
 				x -= nSpanLen; nSpanLen = 0; }	// Reset the span...
 
 			if (x == 0) x = X; }				// If we're at the end of a X line, reset it...
@@ -452,35 +461,60 @@ static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 
 
 static bool SaveFastLight_LightGrid(CPreMainWorld* pMainWorld, CAbstractIO &file)
 {
+	if (!pMainWorld->m_pLightGrid ||
+		pMainWorld->m_LightTable.m_LookupSize[0] == 0 ||
+		pMainWorld->m_LightTable.m_LookupSize[1] == 0 ||
+		pMainWorld->m_LightTable.m_LookupSize[2] == 0)
+	{
+		file << 0.0f << 0.0f << 0.0f;
+		file << 0.0f << 0.0f << 0.0f;
+		file << (uint32)0 << (uint32)0 << (uint32)0;
+		file << (uint32)0;
+		return true;
+	}
+
+	const uint32 nSizeX = pMainWorld->m_LightTable.m_LookupSize[0];
+	const uint32 nSizeY = pMainWorld->m_LightTable.m_LookupSize[1];
+	const uint32 nSizeZ = pMainWorld->m_LightTable.m_LookupSize[2];
+	const uint64 nSlice64 = (uint64)nSizeX * (uint64)nSizeY;
+	const uint64 nSamples64 = nSlice64 * (uint64)nSizeZ;
+	static const uint64 k_nMaxRuntimeSamples = (0x7FFFFFFFULL / 3ULL) - 1ULL;
+	if (nSlice64 > k_nMaxRuntimeSamples || nSamples64 > k_nMaxRuntimeSamples)
+	{
+		DrawStatusText(eST_Error, "Error: LightGrid dimensions (%ux%ux%u) exceed runtime int32/uint32 limits",
+			nSizeX, nSizeY, nSizeZ);
+		return false;
+	}
+
+	// Alloc us up a tmp buffer before writing header...
+	uint8* pLightData = new uint8[(size_t)nSamples64 * 3];
+	if (!pLightData) return false;
+
 	file << pMainWorld->m_LightTable.m_LookupStart.x;	// World Base Pos...
 	file << pMainWorld->m_LightTable.m_LookupStart.y;
 	file << pMainWorld->m_LightTable.m_LookupStart.z;
 	file << pMainWorld->m_LightTable.m_BlockSize.x;		// World Dims...
 	file << pMainWorld->m_LightTable.m_BlockSize.y;
 	file << pMainWorld->m_LightTable.m_BlockSize.z;
-	file << pMainWorld->m_LightTable.m_LookupSize[0];
-	file << pMainWorld->m_LightTable.m_LookupSize[1];
-	file << pMainWorld->m_LightTable.m_LookupSize[2];
+	file << nSizeX;
+	file << nSizeY;
+	file << nSizeZ;
 
-	if (!pMainWorld->m_pLightGrid) return true;		// Write out the data...
-
-	// Alloc us up a tmp buffer and fill in data...
-	uint8* pLightData = new uint8[pMainWorld->m_LightTable.m_LookupSize[2] * pMainWorld->m_LightTable.m_LookupSize[1] * pMainWorld->m_LightTable.m_LookupSize[0] * 3];
-	if (!pLightData) return false;
 	uint8* pDat = pLightData;
-	for (uint32 z = 0; z < pMainWorld->m_LightTable.m_LookupSize[2]; ++z) {
-		for (uint32 y = 0; y < pMainWorld->m_LightTable.m_LookupSize[1]; ++y) {
-			for (uint32 x = 0; x < pMainWorld->m_LightTable.m_LookupSize[0]; ++x) {
-				uint32 iIndex = z * pMainWorld->m_LightTable.m_LookupSize[0] * pMainWorld->m_LightTable.m_LookupSize[1] + y * pMainWorld->m_LightTable.m_LookupSize[0] + x;
-				*pDat = (uint8)LTMIN((uint32)pMainWorld->m_pLightGrid[iIndex].x,0xFF); ++pDat;
-				*pDat = (uint8)LTMIN((uint32)pMainWorld->m_pLightGrid[iIndex].y,0xFF); ++pDat;
-				*pDat = (uint8)LTMIN((uint32)pMainWorld->m_pLightGrid[iIndex].z,0xFF); ++pDat; } } } 
+	for (uint32 z = 0; z < nSizeZ; ++z) {
+		for (uint32 y = 0; y < nSizeY; ++y) {
+			const uint64 nRowOffset = (uint64)z * nSlice64 + (uint64)y * nSizeX;
+			for (uint32 x = 0; x < nSizeX; ++x) {
+				const uint32 iIndex = (uint32)(nRowOffset + x);
+				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].x, 0.0f, 255.0f); ++pDat;
+				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].y, 0.0f, 255.0f); ++pDat;
+				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].z, 0.0f, 255.0f); ++pDat; } } } 
 				//file.Write(&r,sizeof(uint8)); file.Write(&g,sizeof(uint8)); file.Write(&b,sizeof(uint8)); } } } 
 
-	if (!LightGrid_SaveCompressed(pLightData,pMainWorld->m_LightTable.m_LookupSize[0],pMainWorld->m_LightTable.m_LookupSize[1],pMainWorld->m_LightTable.m_LookupSize[2],file)) return false;
+	bool bSaved = LightGrid_SaveCompressed(pLightData, nSizeX, nSizeY, nSizeZ, file);
 	delete[] pLightData;
 
-	return true;
+	return bSaved;
 }
 
 static bool SaveLightGroups(CPreMainWorld* pMainWorld, CAbstractIO &file)
@@ -500,7 +534,9 @@ static bool SaveLightGroups(CPreMainWorld* pMainWorld, CAbstractIO &file)
 		const CPreLightGroup::SLightGrid &cLightGrid = (*iCurLightGroup)->GetLightGrid();
 		SaveVector(file, uint32, cLightGrid.m_vOffset);
 		SaveVector(file, uint32, cLightGrid.m_vSize);
-		file.Write(cLightGrid.m_pSamples, cLightGrid.GetTotalSampleCount());
+		const uint32 nTotalLG = cLightGrid.GetTotalSampleCount();
+		if (cLightGrid.m_pSamples && nTotalLG > 0)
+			file.Write(cLightGrid.m_pSamples, nTotalLG);
 	}
 
 	return true;

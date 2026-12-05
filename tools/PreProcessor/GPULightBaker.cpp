@@ -73,6 +73,10 @@ namespace
 		uint32_t g_HasClosestTree;
 		uint32_t g_BricksX;
 		uint32_t g_BricksY;
+
+		uint32_t g_UseSamplePositions;
+		uint32_t g_NumSolidWorlds;
+		uint32_t g_GridPad[2];
 	};
 
 	struct CBPolyParams
@@ -89,7 +93,7 @@ namespace
 		uint32_t g_CellCount;
 
 		uint32_t g_NumPolyJobs;
-		uint32_t g_Pad0;
+		uint32_t g_SuperSample;
 		uint32_t g_Pad1;
 		uint32_t g_Pad2;
 	};
@@ -355,17 +359,40 @@ struct AmbPoly {
 };
 
 struct ClosestNode {
+	float3 bMin;
 	uint firstPoly;
+	float3 bMax;
 	uint polyCount;
 	uint leftNode;
-	uint pad;
+	uint3 pad;
 };
 
 struct ClosestPoly {
-	float3 center;
+	float3 bMin;
 	float radius;
+	float3 bMax;
+	uint firstVert;
+	float3 center;
+	uint numVerts;
 	float3 amb;
 	uint pad;
+	float3 normal;
+	float planeDist;
+};
+
+struct SolidWorld {
+	float3 bMin;
+	uint rootNode;
+	float3 bMax;
+	uint bCheckAABB;
+};
+
+struct SolidBSPNode {
+	float3 normal;
+	float dist;
+	uint frontChild;
+	uint backChild;
+	uint2 pad;
 };
 
 cbuffer CBGridParams : register(b0) {
@@ -393,77 +420,296 @@ cbuffer CBGridParams : register(b0) {
 	uint g_HasClosestTree;
 	uint g_BricksX;
 	uint g_BricksY;
+
+	uint g_UseSamplePositions;
+	uint g_NumSolidWorlds;
+	uint2 g_GridPad;
 };
 
-StructuredBuffer<BVHNode>     g_AmbNodes     : register(t3);
-StructuredBuffer<AmbPoly>     g_AmbPolys     : register(t4);
-StructuredBuffer<float4>      g_AmbVerts     : register(t5);
-StructuredBuffer<ClosestNode> g_ClosestNodes : register(t6);
-StructuredBuffer<ClosestPoly> g_ClosestPolys : register(t7);
+StructuredBuffer<BVHNode>      g_AmbNodes     : register(t3);
+StructuredBuffer<AmbPoly>      g_AmbPolys     : register(t4);
+StructuredBuffer<float4>       g_AmbVerts     : register(t5);
+StructuredBuffer<ClosestNode>  g_ClosestNodes : register(t6);
+StructuredBuffer<ClosestPoly>  g_ClosestPolys : register(t7);
+StructuredBuffer<SolidWorld>   g_SolidWorlds  : register(t8);
+StructuredBuffer<SolidBSPNode> g_SolidNodes   : register(t9);
+StructuredBuffer<float4>       g_ClosestVerts : register(t10);
+StructuredBuffer<float4>       g_GridSamples  : register(t11);
 
 RWStructuredBuffer<float4>    g_OutColors    : register(u0);
+
+float CalcClosestTieEps(float distSqr) {
+	return max(1e-5f, distSqr * 1e-6f);
+}
+
+bool IsAABBEmpty(float3 bMin, float3 bMax) {
+	return any(bMin > bMax);
+}
 
 float DistPointToAABBSqr(float3 p, float3 bMin, float3 bMax) {
 	float3 d = max(max(bMin - p, p - bMax), float3(0.0f, 0.0f, 0.0f));
 	return dot(d, d);
 }
 
-bool GetClosestPolyGPU(float3 vPos, out float outClosestDist, out float3 outAmb) {
+float DistSqrPointToTriangle(float3 p, float3 a, float3 b, float3 c, out float3 outPt) {
+	float3 ab = b - a;
+	float3 ac = c - a;
+	float3 ap = p - a;
+	float d1 = dot(ab, ap);
+	float d2 = dot(ac, ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) {
+		outPt = a;
+		return dot(ap, ap);
+	}
+
+	float3 bp = p - b;
+	float d3 = dot(ab, bp);
+	float d4 = dot(ac, bp);
+	if (d3 >= 0.0f && d4 <= d3) {
+		outPt = b;
+		return dot(bp, bp);
+	}
+
+	float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+		float denom = d1 - d3;
+		float v = (denom > 1e-20f) ? (d1 / denom) : 0.0f;
+		outPt = a + v * ab;
+		float3 d = p - outPt;
+		return dot(d, d);
+	}
+
+	float3 cp = p - c;
+	float d5 = dot(ab, cp);
+	float d6 = dot(ac, cp);
+	if (d6 >= 0.0f && d5 <= d6) {
+		outPt = c;
+		return dot(cp, cp);
+	}
+
+	float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+		float denom = d2 - d6;
+		float w = (denom > 1e-20f) ? (d2 / denom) : 0.0f;
+		outPt = a + w * ac;
+		float3 d = p - outPt;
+		return dot(d, d);
+	}
+
+	float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		float t1 = d4 - d3;
+		float t2 = d5 - d6;
+		float denom = t1 + t2;
+		float w = (denom > 1e-20f) ? (t1 / denom) : 0.0f;
+		outPt = b + w * (c - b);
+		float3 d = p - outPt;
+		return dot(d, d);
+	}
+
+	float sum = va + vb + vc;
+	if (sum <= 1e-20f) {
+		float aa = dot(ap, ap);
+		float bb = dot(bp, bp);
+		float cc = dot(cp, cp);
+		outPt = a;
+		float best = aa;
+		if (bb < best) { best = bb; outPt = b; }
+		if (cc < best) { best = cc; outPt = c; }
+		return best;
+	}
+	float invSum = 1.0f / sum;
+	float v = vb * invSum;
+	float w = vc * invSum;
+	outPt = a + ab * v + ac * w;
+	float3 d = p - outPt;
+	return dot(d, d);
+}
+
+float DistSqrPointToClosestPoly(float3 p, ClosestPoly cp, out float3 outPt) {
+	if (cp.numVerts >= 3u) {
+		float3 v0 = g_ClosestVerts[cp.firstVert].xyz;
+		float3 bestPt = v0;
+		float bestDistSqr = DistSqrPointToTriangle(
+			p, v0, g_ClosestVerts[cp.firstVert + 1u].xyz, g_ClosestVerts[cp.firstVert + 2u].xyz, bestPt);
+		[loop]
+		for (uint k = 3u; k < cp.numVerts; ++k) {
+			float3 triPt;
+			float d = DistSqrPointToTriangle(
+				p, v0, g_ClosestVerts[cp.firstVert + k - 1u].xyz, g_ClosestVerts[cp.firstVert + k].xyz, triPt);
+			if (d < bestDistSqr) {
+				bestDistSqr = d;
+				bestPt = triPt;
+			}
+		}
+		outPt = bestPt;
+		return bestDistSqr;
+	}
+	if (cp.numVerts == 2u) {
+		float3 v1 = g_ClosestVerts[cp.firstVert + 1u].xyz;
+		return DistSqrPointToTriangle(p, g_ClosestVerts[cp.firstVert].xyz, v1, v1, outPt);
+	}
+	if (cp.numVerts == 1u) {
+		outPt = g_ClosestVerts[cp.firstVert].xyz;
+		float3 d = p - outPt;
+		return dot(d, d);
+	}
+	outPt = cp.center;
+	float3 d = p - cp.center;
+	return dot(d, d);
+}
+
+bool GetClosestPolyGPUEx(
+	float3 vPos,
+	float fInitialLimitSqr,
+	out float outClosestDist,
+	out float3 outAmb,
+	out float3 outClosestPt,
+	out float3 outNormal,
+	out float outPlaneDist,
+	out float outMinDistSqr)
+{
 	outClosestDist = 1e30f;
 	outAmb = float3(0.0f, 0.0f, 0.0f);
+	outClosestPt = vPos;
+	outNormal = float3(0.0f, 1.0f, 0.0f);
+	outPlaneDist = 0.0f;
+	outMinDistSqr = 1e30f;
 	if (g_HasClosestTree == 0) return false;
-	if (any(vPos < g_ClosestMin) || any(vPos > g_ClosestMax)) return false;
 
-	float3 curMin = g_ClosestMin;
-	float3 curMax = g_ClosestMax;
-	uint nodeIdx = 0;
+	uint stack[64];
+	int sp = 0;
+	ClosestNode root = g_ClosestNodes[0];
+	if (!IsAABBEmpty(root.bMin, root.bMax)) {
+		stack[sp++] = 0;
+	}
+
+	bool bLimited = (fInitialLimitSqr < 1e29f);
+	float fBoundLimit = bLimited ? (fInitialLimitSqr + CalcClosestTieEps(fInitialLimitSqr)) : 1e30f;
+
 	bool bFound = false;
+	float fMinDistSqr = 1e30f;
 
 	[loop]
-	for (uint iter = 0; iter < 64; ++iter) {
+	while (sp > 0) {
+		uint nodeIdx = stack[--sp];
 		ClosestNode cn = g_ClosestNodes[nodeIdx];
+		if (IsAABBEmpty(cn.bMin, cn.bMax))
+			continue;
+
+		float nodePruneLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+		if ((bFound || bLimited) && DistPointToAABBSqr(vPos, cn.bMin, cn.bMax) > nodePruneLimit)
+			continue;
+
 		[loop]
 		for (uint i = 0; i < cn.polyCount; ++i) {
 			ClosestPoly cp = g_ClosestPolys[cn.firstPoly + i];
-			float fPolyDist = length(vPos - cp.center) + cp.radius;
-			if (fPolyDist < outClosestDist) {
-				outClosestDist = fPolyDist;
-				outAmb = cp.amb;
+			float polyPruneLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+			if ((bFound || bLimited) && !IsAABBEmpty(cp.bMin, cp.bMax) && DistPointToAABBSqr(vPos, cp.bMin, cp.bMax) > polyPruneLimit)
+				continue;
+
+			float fCenterDist = length(vPos - cp.center);
+			float fSphereLower = fCenterDist - cp.radius;
+			if ((bFound || bLimited) && fSphereLower > 0.0f && (fSphereLower * fSphereLower) > polyPruneLimit)
+				continue;
+
+			float3 polyPt;
+			float fPolyDistSqr = DistSqrPointToClosestPoly(vPos, cp, polyPt);
+			if (!bFound && bLimited && fPolyDistSqr > fBoundLimit)
+				continue;
+			float fTieDist = fCenterDist + cp.radius;
+
+			if (!bFound) {
 				bFound = true;
+				fMinDistSqr = fPolyDistSqr;
+				outClosestDist = fTieDist;
+				outAmb = cp.amb;
+				outClosestPt = polyPt;
+				outNormal = cp.normal;
+				outPlaneDist = cp.planeDist;
+			} else {
+				float fTieEps = CalcClosestTieEps(fMinDistSqr);
+				if (fPolyDistSqr + fTieEps < fMinDistSqr) {
+					fMinDistSqr = fPolyDistSqr;
+					outClosestDist = fTieDist;
+					outAmb = cp.amb;
+					outClosestPt = polyPt;
+					outNormal = cp.normal;
+					outPlaneDist = cp.planeDist;
+				} else if (fPolyDistSqr <= fMinDistSqr + fTieEps) {
+					fMinDistSqr = min(fMinDistSqr, fPolyDistSqr);
+					if (fTieDist < outClosestDist) {
+						outClosestDist = fTieDist;
+						outAmb = cp.amb;
+						outClosestPt = polyPt;
+						outNormal = cp.normal;
+						outPlaneDist = cp.planeDist;
+					}
+				}
 			}
 		}
 
 		if (cn.leftNode == 0xFFFFFFFFu)
-			break;
+			continue;
 
-		float3 sz = curMax - curMin;
-		uint axis = 0;
-		float maxSz = sz.x;
-		if (sz.y > maxSz) { maxSz = sz.y; axis = 1; }
-		if (sz.z > maxSz) { axis = 2; }
+		uint leftIdx = cn.leftNode;
+		uint rightIdx = cn.leftNode + 1u;
+		ClosestNode leftN = g_ClosestNodes[leftIdx];
+		ClosestNode rightN = g_ClosestNodes[rightIdx];
 
-		float3 leftMax = curMax;
-		float3 rightMin = curMin;
-		if (axis == 0) {
-			float mid = curMin.x + sz.x * 0.5f;
-			leftMax.x = mid; rightMin.x = mid;
-		} else if (axis == 1) {
-			float mid = curMin.y + sz.y * 0.5f;
-			leftMax.y = mid; rightMin.y = mid;
-		} else {
-			float mid = curMin.z + sz.z * 0.5f;
-			leftMax.z = mid; rightMin.z = mid;
-		}
+		bool leftEmpty = IsAABBEmpty(leftN.bMin, leftN.bMax);
+		bool rightEmpty = IsAABBEmpty(rightN.bMin, rightN.bMax);
+		float leftLB = leftEmpty ? 1e30f : DistPointToAABBSqr(vPos, leftN.bMin, leftN.bMax);
+		float rightLB = rightEmpty ? 1e30f : DistPointToAABBSqr(vPos, rightN.bMin, rightN.bMax);
 
-		if (all(vPos >= curMin) && all(vPos <= leftMax)) {
-			curMax = leftMax;
-			nodeIdx = cn.leftNode;
-		} else {
-			curMin = rightMin;
-			nodeIdx = cn.leftNode + 1;
+		float childLimit = bFound ? (fMinDistSqr + CalcClosestTieEps(fMinDistSqr)) : fBoundLimit;
+		bool visitLeft = !leftEmpty && ((!bFound && !bLimited) || leftLB <= childLimit);
+		bool visitRight = !rightEmpty && ((!bFound && !bLimited) || rightLB <= childLimit);
+
+		if (visitLeft && visitRight) {
+			uint nearIdx = (leftLB <= rightLB) ? leftIdx : rightIdx;
+			uint farIdx  = (leftLB <= rightLB) ? rightIdx : leftIdx;
+			if (sp < 63) stack[sp++] = farIdx;
+			if (sp < 64) stack[sp++] = nearIdx;
+		} else if (visitLeft) {
+			if (sp < 64) stack[sp++] = leftIdx;
+		} else if (visitRight) {
+			if (sp < 64) stack[sp++] = rightIdx;
 		}
 	}
-	return bFound;
+	if (!bFound || (bLimited && fMinDistSqr > fInitialLimitSqr))
+		return false;
+	outMinDistSqr = fMinDistSqr;
+	return true;
+}
+
+bool GetClosestPolyGPU(float3 vPos, out float outClosestDist, out float3 outAmb) {
+	float3 dummyPt, dummyNorm;
+	float dummyPlaneDist, dummyMinSqr;
+	return GetClosestPolyGPUEx(vPos, 1e30f, outClosestDist, outAmb, dummyPt, dummyNorm, dummyPlaneDist, dummyMinSqr);
+}
+
+bool IsPointInWorldSolidGPU(float3 vPos) {
+	[loop]
+	for (uint wi = 0; wi < g_NumSolidWorlds; ++wi) {
+		SolidWorld sw = g_SolidWorlds[wi];
+		if (sw.bCheckAABB != 0u) {
+			if (vPos.x < sw.bMin.x || vPos.x > sw.bMax.x ||
+				vPos.y < sw.bMin.y || vPos.y > sw.bMax.y ||
+				vPos.z < sw.bMin.z || vPos.z > sw.bMax.z)
+				continue;
+		}
+		uint nodeIdx = sw.rootNode;
+		[loop]
+		for (uint step = 0u; step < 16384u && nodeIdx < 0xFFFFFFFEu; ++step) {
+			SolidBSPNode bn = g_SolidNodes[nodeIdx];
+			float fDot = dot(bn.normal, vPos) - bn.dist;
+			nodeIdx = (fDot >= 0.0f) ? bn.frontChild : bn.backChild;
+		}
+		if (nodeIdx == 0xFFFFFFFFu)
+			return true;
+	}
+	return false;
 }
 
 [numthreads(64, 1, 1)]
@@ -476,16 +722,21 @@ void CSGridAmbient(uint3 DTid : SV_DispatchThreadID) {
 	uint nY = tmp % g_SizeY;
 	uint nZ = tmp / g_SizeY;
 
-	float3 vPos = g_LookupStart + float3((float)nX, (float)nY, (float)nZ) * g_BlockSize;
+	float3 vPos = (g_UseSamplePositions != 0u)
+		? g_GridSamples[DTid.x].xyz
+		: (g_LookupStart + float3((float)nX, (float)nY, (float)nZ) * g_BlockSize);
 	float3 vColor = g_AmbientLight;
 
 	float fClosestDist;
 	float3 vFallbackAmb;
-	if (GetClosestPolyGPU(vPos, fClosestDist, vFallbackAmb)) {
+	float3 dummyPt, dummyNorm;
+	float dummyPlaneDist, fMinDistSqr;
+	if (GetClosestPolyGPUEx(vPos, 1e30f, fClosestDist, vFallbackAmb, dummyPt, dummyNorm, dummyPlaneDist, fMinDistSqr)) {
 		if (g_bVolumetricAmbient == 0) {
 			vColor += vFallbackAmb;
 		} else {
-			float fAmbientVol = fClosestDist * 2.0f;
+			float fActualDist = sqrt(max(fMinDistSqr, 0.0f));
+			float fAmbientVol = fActualDist * 2.0f;
 			float fAmbientVolSq = fAmbientVol * fAmbientVol;
 			float fTotalArea = 0.0f;
 			float3 vTotalAmb = float3(0.0f, 0.0f, 0.0f);
@@ -536,10 +787,89 @@ void CSGridAmbient(uint3 DTid : SV_DispatchThreadID) {
 
 			if (fTotalArea > 0.0f)
 				vColor += vTotalAmb / fTotalArea;
+			else
+				vColor += vFallbackAmb;
 		}
 	}
 
 	g_OutColors[DTid.x] = float4(vColor, 0.0f);
+}
+
+[numthreads(64, 1, 1)]
+void CSResolveGridSamples(uint3 DTid : SV_DispatchThreadID) {
+	if (DTid.x >= g_PointCount) return;
+
+	uint globalIdx = g_PointOffset + DTid.x;
+	uint nX = globalIdx % g_SizeX;
+	uint tmp = globalIdx / g_SizeX;
+	uint nY = tmp % g_SizeY;
+	uint nZ = tmp / g_SizeY;
+
+	float3 vGridPos = g_LookupStart + float3((float)nX, (float)nY, (float)nZ) * g_BlockSize;
+	float3 outPos = vGridPos;
+	bool bInSolid = IsPointInWorldSolidGPU(vGridPos);
+
+	float fClosestDist;
+	float3 vFallbackAmb;
+	float3 vClosestPt;
+	float3 vNormal;
+	float fPlaneDist;
+	float fMinDistSqr;
+	float fInitialLimitSqr = bInSolid ? 1e30f : (0.055f * 0.055f);
+
+	if (!GetClosestPolyGPUEx(vGridPos, fInitialLimitSqr,
+			fClosestDist, vFallbackAmb, vClosestPt, vNormal, fPlaneDist, fMinDistSqr)) {
+		g_OutColors[DTid.x] = float4(outPos, bInSolid ? 2.0f : 0.0f);
+		return;
+	}
+
+	float fNormMagSqr = dot(vNormal, vNormal);
+	if (fNormMagSqr > 1e-12f && abs(fNormMagSqr - 1.0f) > 1e-4f) {
+		float fInvMag = 1.0f / sqrt(fNormMagSqr);
+		vNormal *= fInvMag;
+		fPlaneDist *= fInvMag;
+	}
+
+	float fSignedPlaneDist = dot(vNormal, vGridPos) - fPlaneDist;
+
+	if (!bInSolid) {
+		if (fMinDistSqr < (0.05f * 0.05f) &&
+			fSignedPlaneDist >= -0.01f &&
+			fSignedPlaneDist < 0.05f) {
+			float3 vNudged = vGridPos + vNormal * (0.05f - fSignedPlaneDist);
+			if (!IsPointInWorldSolidGPU(vNudged))
+				outPos = vNudged;
+		}
+		g_OutColors[DTid.x] = float4(outPos, 0.0f);
+		return;
+	}
+
+	// Grid point sits inside a ClipLight=TRUE solid: push just outside the nearest front surface.
+	float3 vEscape = vClosestPt - vGridPos;
+	float fEscapeLenSqr = dot(vEscape, vEscape);
+	bool bHasEscapeDir = false;
+	float3 vEscapeDir = float3(0.0f, 0.0f, 0.0f);
+	if (fEscapeLenSqr > 1e-6f) {
+		vEscapeDir = vEscape / sqrt(fEscapeLenSqr);
+		if (dot(vEscapeDir, vNormal) > 0.05f)
+			bHasEscapeDir = true;
+	}
+
+	float3 cands[4];
+	uint nCands = 0;
+	if (bHasEscapeDir) cands[nCands++] = vClosestPt + vEscapeDir * 0.25f;
+	cands[nCands++] = vClosestPt + vNormal * 0.25f;
+	if (bHasEscapeDir) cands[nCands++] = vClosestPt + vEscapeDir * 0.50f;
+	cands[nCands++] = vClosestPt + vNormal * 0.50f;
+
+	for (uint i = 0u; i < nCands; ++i) {
+		if (!IsPointInWorldSolidGPU(cands[i])) {
+			g_OutColors[DTid.x] = float4(cands[i], 1.0f);
+			return;
+		}
+	}
+
+	g_OutColors[DTid.x] = float4(outPos, 2.0f);
 }
 )HLSL";
 
@@ -607,6 +937,9 @@ cbuffer CBGridParams : register(b0) {
 	uint g_HasClosestTree;
 	uint g_BricksX;
 	uint g_BricksY;
+
+	uint g_UseSamplePositions;
+	uint3 g_GridPad;
 };
 
 StructuredBuffer<BVHNode>   g_SceneNodes  : register(t0);
@@ -614,6 +947,7 @@ StructuredBuffer<BVHTri>    g_SceneTris   : register(t1);
 StructuredBuffer<GpuLight>  g_Lights      : register(t2);
 StructuredBuffer<GridBrick> g_GridBricks  : register(t8);
 StructuredBuffer<uint>      g_BrickLights : register(t9);
+StructuredBuffer<float4>    g_GridSamples : register(t11);
 
 RWStructuredBuffer<float4>  g_OutColors   : register(u0);
 
@@ -693,7 +1027,9 @@ void CSGridLights(uint3 DTid : SV_DispatchThreadID) {
 	uint nY = tmp % g_SizeY;
 	uint nZ = tmp / g_SizeY;
 
-	float3 vPos = g_LookupStart + float3((float)nX, (float)nY, (float)nZ) * g_BlockSize;
+	float3 vPos = (g_UseSamplePositions != 0u)
+		? g_GridSamples[DTid.x].xyz
+		: (g_LookupStart + float3((float)nX, (float)nY, (float)nZ) * g_BlockSize);
 	float3 vColor = (g_bAmbient != 0) ? g_OutColors[DTid.x].xyz : float3(0.0f, 0.0f, 0.0f);
 
 	if (g_NumLights > 0) {
@@ -708,7 +1044,7 @@ void CSGridLights(uint3 DTid : SV_DispatchThreadID) {
 			GpuLight light = g_Lights[g_BrickLights[brick.lightStart + i]];
 			float3 vToLight = light.pos - vPos;
 			float distSqr = dot(vToLight, vToLight);
-			bool bLit = (distSqr <= light.maxDistSqr);
+			bool bLit = (light.objBrightScale > 0.0f) && (distSqr <= light.maxDistSqr);
 
 			if (bLit && light.bDirectional != 0 && distSqr > 1e-10f) {
 				float3 dirNorm = -vToLight / sqrt(distSqr);
@@ -728,10 +1064,10 @@ void CSGridLights(uint3 DTid : SV_DispatchThreadID) {
 					distPercent = (abs(denom) > 1e-10f) ? (1.0f / denom) : 0.0f;
 				} else if (light.attType == 0u) {
 					float r = (light.maxDistSqr > 0.0f) ? (distSqr / light.maxDistSqr) : 1.0f;
-					float f = 1.0f - r;
+					float f = max(0.0f, 1.0f - r);
 					distPercent = f * f;
 				} else {
-					distPercent = (light.maxDist > 0.0f) ? (1.0f - sqrt(distSqr) / light.maxDist) : 0.0f;
+					distPercent = (light.maxDist > 0.0f) ? max(0.0f, 1.0f - sqrt(distSqr) / light.maxDist) : 0.0f;
 				}
 
 				if (light.bDirectional != 0) {
@@ -825,7 +1161,7 @@ cbuffer CBPolyParams : register(b0) {
 	uint g_CellCount;
 
 	uint g_NumPolyJobs;
-	uint g_Pad0;
+	uint g_SuperSample;
 	uint g_Pad1;
 	uint g_Pad2;
 };
@@ -909,42 +1245,134 @@ bool TraceSceneAnyHit(float3 vStart, float3 vEnd) {
 
 float3 MovePointIntoPolyGPU(float3 vPos, uint edgePolyStart, uint edgePolyCount) {
 	if (edgePolyCount == 0) return vPos;
-	float fClosestDistSqr = 1000000.0f;
-	float3 vClosest = vPos;
-	bool bFoundInside = false;
+	bool bFoundOrigInside = false;
+	bool bHasInside = false;
+	float fClosestInsideDistSqr = 1.0e12f;
+	float3 vClosestInside = vPos;
+
+	bool bHasFallback = false;
+	float fClosestFallbackDistSqr = 1.0e12f;
+	float3 vClosestFallback = vPos;
 
 	[loop]
-	for (uint p = 0; p < edgePolyCount && !bFoundInside; ++p) {
+	for (uint p = 0; p < edgePolyCount && !bFoundOrigInside; ++p) {
 		EdgePoly ep = g_EdgePolys[edgePolyStart + p];
 		float3 dBox = max(float3(0.0f, 0.0f, 0.0f), max(ep.aabbMin - vPos, vPos - ep.aabbMax));
-		if (p == 0 || dot(dBox, dBox) <= fClosestDistSqr) {
+		if (p == 0 || !bHasInside || dot(dBox, dBox) <= fClosestInsideDistSqr) {
 			float3 vResult = vPos;
-			bool bOutside = false;
+			bool bStartOutside = false;
+			bool bResultInside = false;
+			float3 vViolNormSum = float3(0.0f, 0.0f, 0.0f);
 
 			[loop]
-			for (uint e = 0; e < ep.numPlanes; ++e) {
-				float4 pl = g_EdgePlanes[ep.firstPlane + e];
-				float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
-				if (fEdgeDist > -0.0001f) {
-					bOutside = true;
-					vResult -= pl.xyz * (fEdgeDist + 0.1f);
+			for (uint iter = 0; iter < 8u; ++iter) {
+				float fInset = (iter < 2u) ? 0.1f : 0.005f;
+				bool bIterOutside = false;
+
+				[loop]
+				for (uint e = 0; e < ep.numPlanes; ++e) {
+					float4 pl = g_EdgePlanes[ep.firstPlane + e];
+					float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+					if (fEdgeDist > -0.0001f) {
+						if (iter == 0u) bStartOutside = true;
+						bIterOutside = true;
+						vViolNormSum += pl.xyz;
+						vResult -= pl.xyz * (fEdgeDist + fInset);
+					}
+				}
+
+				if (!bIterOutside) {
+					if (!bStartOutside) {
+						vClosestInside = vPos;
+						bFoundOrigInside = true;
+						bHasInside = true;
+					} else {
+						bResultInside = true;
+					}
+					break;
+				}
+
+				if (iter == 7u) {
+					float normMagSq = dot(vViolNormSum, vViolNormSum);
+					if (normMagSq > 1e-8f) {
+						float3 vBisectIn = -vViolNormSum / sqrt(normMagSq);
+						float fStep = 0.0f;
+						bool bNeedStep = false;
+						[loop]
+						for (uint eBisect = 0; eBisect < ep.numPlanes; ++eBisect) {
+							float4 pl = g_EdgePlanes[ep.firstPlane + eBisect];
+							float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+							if (fEdgeDist > -0.0001f) {
+								float fInRate = -dot(pl.xyz, vBisectIn);
+								if (fInRate > 0.02f) {
+									float t = (fEdgeDist + 0.02f) / fInRate;
+									if (!bNeedStep || t > fStep) {
+										fStep = t;
+										bNeedStep = true;
+									}
+								}
+							}
+						}
+						if (bNeedStep && fStep > 0.0f) {
+							vResult += vBisectIn * min(fStep, 32.0f);
+							[loop]
+							for (uint cIter = 0; cIter < 2u; ++cIter) {
+								bool bCleanupOut = false;
+								[loop]
+								for (uint eClean = 0; eClean < ep.numPlanes; ++eClean) {
+									float4 pl = g_EdgePlanes[ep.firstPlane + eClean];
+									float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+									if (fEdgeDist > -0.0001f) {
+										bCleanupOut = true;
+										vResult -= pl.xyz * (fEdgeDist + 0.005f);
+									}
+								}
+								if (!bCleanupOut) break;
+							}
+						}
+					}
+
+					bResultInside = true;
+					[loop]
+					for (uint eVerify = 0; eVerify < ep.numPlanes; ++eVerify) {
+						float4 pl = g_EdgePlanes[ep.firstPlane + eVerify];
+						if (dot(pl.xyz, vResult) - pl.w > 0.0001f) {
+							bResultInside = false;
+							break;
+						}
+					}
 				}
 			}
 
-			if (!bOutside) {
-				vClosest = vPos;
-				bFoundInside = true;
-			} else {
+			if (!bFoundOrigInside) {
 				float3 d = vResult - vPos;
 				float dSqr = dot(d, d);
-				if (dSqr < fClosestDistSqr) {
-					fClosestDistSqr = dSqr;
-					vClosest = vResult;
+				if (bResultInside) {
+					if (!bHasInside || dSqr < fClosestInsideDistSqr) {
+						bHasInside = true;
+						fClosestInsideDistSqr = dSqr;
+						vClosestInside = vResult;
+					}
+				} else if (!bHasInside) {
+					if (!bHasFallback || dSqr < fClosestFallbackDistSqr) {
+						bHasFallback = true;
+						fClosestFallbackDistSqr = dSqr;
+						vClosestFallback = vResult;
+					}
 				}
 			}
 		}
 	}
-	return vClosest;
+	return bHasInside ? vClosestInside : (bHasFallback ? vClosestFallback : vPos);
+}
+
+float4 CalcTentWeights(float sx, float sy, float sz) {
+	return float4(
+		max(0.0f, 1.0f - max(abs(sx),        abs(sy))),
+		max(0.0f, 1.0f - max(abs(sx - 1.0f), abs(sy))),
+		max(0.0f, 1.0f - max(abs(sx),        abs(sy - 1.0f))),
+		max(0.0f, 1.0f - max(abs(sx - 1.0f), abs(sy - 1.0f)))
+	) * sz;
 }
 
 [numthreads(64, 1, 1)]
@@ -964,7 +1392,15 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 
 	PolyJob job = g_PolyJobs[lo];
 	if (job.lightCount == 0) {
-		g_OutColors[globalCell] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		if (g_SuperSample != 0) {
+			uint baseIdx = globalCell * 4u;
+			g_OutColors[baseIdx + 0u] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			g_OutColors[baseIdx + 1u] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			g_OutColors[baseIdx + 2u] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			g_OutColors[baseIdx + 3u] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		} else {
+			g_OutColors[globalCell] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
 		return;
 	}
 
@@ -975,6 +1411,10 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 
 	float3 sumColor = float3(0.0f, 0.0f, 0.0f);
 	float sumWeight = 0.0f;
+	float3 sumQ0 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ1 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ2 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ3 = float3(0.0f, 0.0f, 0.0f);
 
 	[loop]
 	for (uint s = 0; s < g_NumFilterSamples; ++s) {
@@ -1029,10 +1469,10 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 						distPercent = (abs(denom) > 1e-10f) ? (1.0f / denom) : 0.0f;
 					} else if (light.attType == 0u) {
 						float r = (light.maxDistSqr > 0.0f) ? (distSqr / light.maxDistSqr) : 1.0f;
-						float f = 1.0f - r;
+						float f = max(0.0f, 1.0f - r);
 						distPercent = f * f;
 					} else {
-						distPercent = (light.maxDist > 0.0f) ? (1.0f - distLen / light.maxDist) : 0.0f;
+						distPercent = (light.maxDist > 0.0f) ? max(0.0f, 1.0f - distLen / light.maxDist) : 0.0f;
 					}
 
 					if (light.bDirectional != 0) {
@@ -1049,14 +1489,30 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 			}
 		}
 
-		sumColor += vSampleColor * samp.z;
-		sumWeight += samp.z;
+		if (g_SuperSample != 0) {
+			float4 w = CalcTentWeights(samp.x, samp.y, samp.z);
+			sumQ0 += vSampleColor * w.x;
+			sumQ1 += vSampleColor * w.y;
+			sumQ2 += vSampleColor * w.z;
+			sumQ3 += vSampleColor * w.w;
+		} else {
+			sumColor += vSampleColor * samp.z;
+			sumWeight += samp.z;
+		}
 	}
 
-	if (sumWeight > 0.0f)
-		sumColor /= sumWeight;
+	if (g_SuperSample != 0) {
+		uint baseIdx = globalCell * 4u;
+		g_OutColors[baseIdx + 0u] = float4(sumQ0, 0.0f);
+		g_OutColors[baseIdx + 1u] = float4(sumQ1, 0.0f);
+		g_OutColors[baseIdx + 2u] = float4(sumQ2, 0.0f);
+		g_OutColors[baseIdx + 3u] = float4(sumQ3, 0.0f);
+	} else {
+		if (sumWeight > 0.0f)
+			sumColor /= sumWeight;
 
-	g_OutColors[globalCell] = float4(sumColor, 0.0f);
+		g_OutColors[globalCell] = float4(sumColor, 0.0f);
+	}
 }
 )HLSL";
 
@@ -1114,7 +1570,7 @@ cbuffer CBPolyParams : register(b0) {
 	uint g_CellCount;
 
 	uint g_NumPolyJobs;
-	uint g_Pad0;
+	uint g_SuperSample;
 	uint g_Pad1;
 	uint g_Pad2;
 };
@@ -1219,42 +1675,134 @@ bool TraceSceneClosestSky(float3 vStart, float3 vEnd) {
 
 float3 MovePointIntoPolyGPU(float3 vPos, uint edgePolyStart, uint edgePolyCount) {
 	if (edgePolyCount == 0) return vPos;
-	float fClosestDistSqr = 1000000.0f;
-	float3 vClosest = vPos;
-	bool bFoundInside = false;
+	bool bFoundOrigInside = false;
+	bool bHasInside = false;
+	float fClosestInsideDistSqr = 1.0e12f;
+	float3 vClosestInside = vPos;
+
+	bool bHasFallback = false;
+	float fClosestFallbackDistSqr = 1.0e12f;
+	float3 vClosestFallback = vPos;
 
 	[loop]
-	for (uint p = 0; p < edgePolyCount && !bFoundInside; ++p) {
+	for (uint p = 0; p < edgePolyCount && !bFoundOrigInside; ++p) {
 		EdgePoly ep = g_EdgePolys[edgePolyStart + p];
 		float3 dBox = max(float3(0.0f, 0.0f, 0.0f), max(ep.aabbMin - vPos, vPos - ep.aabbMax));
-		if (p == 0 || dot(dBox, dBox) <= fClosestDistSqr) {
+		if (p == 0 || !bHasInside || dot(dBox, dBox) <= fClosestInsideDistSqr) {
 			float3 vResult = vPos;
-			bool bOutside = false;
+			bool bStartOutside = false;
+			bool bResultInside = false;
+			float3 vViolNormSum = float3(0.0f, 0.0f, 0.0f);
 
 			[loop]
-			for (uint e = 0; e < ep.numPlanes; ++e) {
-				float4 pl = g_EdgePlanes[ep.firstPlane + e];
-				float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
-				if (fEdgeDist > -0.0001f) {
-					bOutside = true;
-					vResult -= pl.xyz * (fEdgeDist + 0.1f);
+			for (uint iter = 0; iter < 8u; ++iter) {
+				float fInset = (iter < 2u) ? 0.1f : 0.005f;
+				bool bIterOutside = false;
+
+				[loop]
+				for (uint e = 0; e < ep.numPlanes; ++e) {
+					float4 pl = g_EdgePlanes[ep.firstPlane + e];
+					float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+					if (fEdgeDist > -0.0001f) {
+						if (iter == 0u) bStartOutside = true;
+						bIterOutside = true;
+						vViolNormSum += pl.xyz;
+						vResult -= pl.xyz * (fEdgeDist + fInset);
+					}
+				}
+
+				if (!bIterOutside) {
+					if (!bStartOutside) {
+						vClosestInside = vPos;
+						bFoundOrigInside = true;
+						bHasInside = true;
+					} else {
+						bResultInside = true;
+					}
+					break;
+				}
+
+				if (iter == 7u) {
+					float normMagSq = dot(vViolNormSum, vViolNormSum);
+					if (normMagSq > 1e-8f) {
+						float3 vBisectIn = -vViolNormSum / sqrt(normMagSq);
+						float fStep = 0.0f;
+						bool bNeedStep = false;
+						[loop]
+						for (uint eBisect = 0; eBisect < ep.numPlanes; ++eBisect) {
+							float4 pl = g_EdgePlanes[ep.firstPlane + eBisect];
+							float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+							if (fEdgeDist > -0.0001f) {
+								float fInRate = -dot(pl.xyz, vBisectIn);
+								if (fInRate > 0.02f) {
+									float t = (fEdgeDist + 0.02f) / fInRate;
+									if (!bNeedStep || t > fStep) {
+										fStep = t;
+										bNeedStep = true;
+									}
+								}
+							}
+						}
+						if (bNeedStep && fStep > 0.0f) {
+							vResult += vBisectIn * min(fStep, 32.0f);
+							[loop]
+							for (uint cIter = 0; cIter < 2u; ++cIter) {
+								bool bCleanupOut = false;
+								[loop]
+								for (uint eClean = 0; eClean < ep.numPlanes; ++eClean) {
+									float4 pl = g_EdgePlanes[ep.firstPlane + eClean];
+									float fEdgeDist = dot(pl.xyz, vResult) - pl.w;
+									if (fEdgeDist > -0.0001f) {
+										bCleanupOut = true;
+										vResult -= pl.xyz * (fEdgeDist + 0.005f);
+									}
+								}
+								if (!bCleanupOut) break;
+							}
+						}
+					}
+
+					bResultInside = true;
+					[loop]
+					for (uint eVerify = 0; eVerify < ep.numPlanes; ++eVerify) {
+						float4 pl = g_EdgePlanes[ep.firstPlane + eVerify];
+						if (dot(pl.xyz, vResult) - pl.w > 0.0001f) {
+							bResultInside = false;
+							break;
+						}
+					}
 				}
 			}
 
-			if (!bOutside) {
-				vClosest = vPos;
-				bFoundInside = true;
-			} else {
+			if (!bFoundOrigInside) {
 				float3 d = vResult - vPos;
 				float dSqr = dot(d, d);
-				if (dSqr < fClosestDistSqr) {
-					fClosestDistSqr = dSqr;
-					vClosest = vResult;
+				if (bResultInside) {
+					if (!bHasInside || dSqr < fClosestInsideDistSqr) {
+						bHasInside = true;
+						fClosestInsideDistSqr = dSqr;
+						vClosestInside = vResult;
+					}
+				} else if (!bHasInside) {
+					if (!bHasFallback || dSqr < fClosestFallbackDistSqr) {
+						bHasFallback = true;
+						fClosestFallbackDistSqr = dSqr;
+						vClosestFallback = vResult;
+					}
 				}
 			}
 		}
 	}
-	return vClosest;
+	return bHasInside ? vClosestInside : (bHasFallback ? vClosestFallback : vPos);
+}
+
+float4 CalcTentWeights(float sx, float sy, float sz) {
+	return float4(
+		max(0.0f, 1.0f - max(abs(sx),        abs(sy))),
+		max(0.0f, 1.0f - max(abs(sx - 1.0f), abs(sy))),
+		max(0.0f, 1.0f - max(abs(sx),        abs(sy - 1.0f))),
+		max(0.0f, 1.0f - max(abs(sx - 1.0f), abs(sy - 1.0f)))
+	) * sz;
 }
 
 [numthreads(64, 1, 1)]
@@ -1286,6 +1834,10 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 
 	float3 sumColor = float3(0.0f, 0.0f, 0.0f);
 	float sumWeight = 0.0f;
+	float3 sumQ0 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ1 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ2 = float3(0.0f, 0.0f, 0.0f);
+	float3 sumQ3 = float3(0.0f, 0.0f, 0.0f);
 
 	[loop]
 	for (uint s = 0; s < g_NumFilterSamples; ++s) {
@@ -1298,16 +1850,35 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 
 		float3 sunStart = vSamplePos - g_SunDir * job.lightPenScale;
 		float3 sunEnd = sunStart - g_SunDir * g_SunRayLength;
-		if (TraceSceneClosestSky(sunStart, sunEnd)) {
-			sumColor += sunContrib * samp.z;
+		bool bSunLit = TraceSceneClosestSky(sunStart, sunEnd);
+		if (g_SuperSample != 0) {
+			if (bSunLit) {
+				float4 w = CalcTentWeights(samp.x, samp.y, samp.z);
+				sumQ0 += sunContrib * w.x;
+				sumQ1 += sunContrib * w.y;
+				sumQ2 += sunContrib * w.z;
+				sumQ3 += sunContrib * w.w;
+			}
+		} else {
+			if (bSunLit) {
+				sumColor += sunContrib * samp.z;
+			}
+			sumWeight += samp.z;
 		}
-		sumWeight += samp.z;
 	}
 
-	if (sumWeight > 0.0f)
-		sumColor /= sumWeight;
+	if (g_SuperSample != 0) {
+		uint baseIdx = globalCell * 4u;
+		g_OutColors[baseIdx + 0u] += float4(sumQ0, 0.0f);
+		g_OutColors[baseIdx + 1u] += float4(sumQ1, 0.0f);
+		g_OutColors[baseIdx + 2u] += float4(sumQ2, 0.0f);
+		g_OutColors[baseIdx + 3u] += float4(sumQ3, 0.0f);
+	} else {
+		if (sumWeight > 0.0f)
+			sumColor /= sumWeight;
 
-	g_OutColors[globalCell] += float4(sumColor, 0.0f);
+		g_OutColors[globalCell] += float4(sumColor, 0.0f);
+	}
 }
 )HLSL";
 }
@@ -1318,9 +1889,9 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 
 void CAmbientPolyBVH::Clear()
 {
-	m_Nodes.clear();
-	m_Polys.clear();
-	m_Verts.clear();
+	std::vector<SGpuBVHNode>().swap(m_Nodes);
+	std::vector<SGpuAmbientPoly>().swap(m_Polys);
+	std::vector<SGpuVec4>().swap(m_Verts);
 }
 
 void CAmbientPolyBVH::Build(std::vector<SGpuAmbientPoly> &polys, std::vector<SGpuVec4> &verts)
@@ -1419,6 +1990,7 @@ struct CGPULightBaker::Impl
 	ID3D11Device *pDevice = NULL;
 	ID3D11DeviceContext *pCtx = NULL;
 	ID3D11ComputeShader *pCSGridAmb = NULL;
+	ID3D11ComputeShader *pCSGridResolve = NULL;
 	ID3D11ComputeShader *pCSGridLights = NULL;
 	ID3D11ComputeShader *pCSLMLights = NULL;
 	ID3D11ComputeShader *pCSLMSun = NULL;
@@ -1432,13 +2004,17 @@ struct CGPULightBaker::Impl
 	ID3D11Buffer *pAmbNodesBuf   = NULL; ID3D11ShaderResourceView *pAmbNodesSRV   = NULL;
 	ID3D11Buffer *pAmbPolysBuf   = NULL; ID3D11ShaderResourceView *pAmbPolysSRV   = NULL;
 	ID3D11Buffer *pAmbVertsBuf   = NULL; ID3D11ShaderResourceView *pAmbVertsSRV   = NULL;
-	ID3D11Buffer *pClosNodesBuf  = NULL; ID3D11ShaderResourceView *pClosNodesSRV  = NULL;
-	ID3D11Buffer *pClosPolysBuf  = NULL; ID3D11ShaderResourceView *pClosPolysSRV  = NULL;
+	ID3D11Buffer *pClosNodesBuf   = NULL; ID3D11ShaderResourceView *pClosNodesSRV   = NULL;
+	ID3D11Buffer *pClosPolysBuf   = NULL; ID3D11ShaderResourceView *pClosPolysSRV   = NULL;
+	ID3D11Buffer *pClosVertsBuf   = NULL; ID3D11ShaderResourceView *pClosVertsSRV   = NULL;
+	ID3D11Buffer *pSolidWorldsBuf = NULL; ID3D11ShaderResourceView *pSolidWorldsSRV = NULL;
+	ID3D11Buffer *pSolidNodesBuf  = NULL; ID3D11ShaderResourceView *pSolidNodesSRV  = NULL;
 
 	// Reusable dynamic buffers
 	ID3D11Buffer *pLightsBuf     = NULL; ID3D11ShaderResourceView *pLightsSRV     = NULL; size_t lightsCap = 0;
 	ID3D11Buffer *pBrickBuf      = NULL; ID3D11ShaderResourceView *pBrickSRV      = NULL; size_t brickCap = 0;
 	ID3D11Buffer *pBrickLightBuf = NULL; ID3D11ShaderResourceView *pBrickLightSRV = NULL; size_t brickLightCap = 0;
+	ID3D11Buffer *pGridSamplesBuf= NULL; ID3D11ShaderResourceView *pGridSamplesSRV= NULL; size_t gridSamplesCap = 0;
 	ID3D11Buffer *pJobsBuf       = NULL; ID3D11ShaderResourceView *pJobsSRV       = NULL; size_t jobsCap = 0;
 	ID3D11Buffer *pPolyLightBuf  = NULL; ID3D11ShaderResourceView *pPolyLightSRV  = NULL; size_t polyLightCap = 0;
 	ID3D11Buffer *pEdgePolyBuf   = NULL; ID3D11ShaderResourceView *pEdgePolySRV   = NULL; size_t edgePolyCap = 0;
@@ -1449,6 +2025,8 @@ struct CGPULightBaker::Impl
 	ID3D11Buffer *pOutStageBuf   = NULL; size_t outCap = 0;
 
 	bool hasClosestTree = false;
+	bool hasSolidBSP = false;
+	uint32_t numSolidWorlds = 0;
 	float closestMin[3] = { 0, 0, 0 };
 	float closestMax[3] = { 0, 0, 0 };
 	uint32_t currentLightsCount = 0;
@@ -1615,10 +2193,14 @@ void CGPULightBaker::Shutdown()
 	SafeRelease(m_pImpl->pEdgePolySRV);   SafeRelease(m_pImpl->pEdgePolyBuf);
 	SafeRelease(m_pImpl->pPolyLightSRV);  SafeRelease(m_pImpl->pPolyLightBuf);
 	SafeRelease(m_pImpl->pJobsSRV);       SafeRelease(m_pImpl->pJobsBuf);
+	SafeRelease(m_pImpl->pGridSamplesSRV);SafeRelease(m_pImpl->pGridSamplesBuf);
 	SafeRelease(m_pImpl->pBrickLightSRV); SafeRelease(m_pImpl->pBrickLightBuf);
 	SafeRelease(m_pImpl->pBrickSRV);      SafeRelease(m_pImpl->pBrickBuf);
 	SafeRelease(m_pImpl->pLightsSRV);     SafeRelease(m_pImpl->pLightsBuf);
 
+	SafeRelease(m_pImpl->pSolidNodesSRV);  SafeRelease(m_pImpl->pSolidNodesBuf);
+	SafeRelease(m_pImpl->pSolidWorldsSRV); SafeRelease(m_pImpl->pSolidWorldsBuf);
+	SafeRelease(m_pImpl->pClosVertsSRV);   SafeRelease(m_pImpl->pClosVertsBuf);
 	SafeRelease(m_pImpl->pClosPolysSRV);  SafeRelease(m_pImpl->pClosPolysBuf);
 	SafeRelease(m_pImpl->pClosNodesSRV);  SafeRelease(m_pImpl->pClosNodesBuf);
 	SafeRelease(m_pImpl->pAmbVertsSRV);   SafeRelease(m_pImpl->pAmbVertsBuf);
@@ -1632,6 +2214,7 @@ void CGPULightBaker::Shutdown()
 	SafeRelease(m_pImpl->pCSLMSun);
 	SafeRelease(m_pImpl->pCSLMLights);
 	SafeRelease(m_pImpl->pCSGridLights);
+	SafeRelease(m_pImpl->pCSGridResolve);
 	SafeRelease(m_pImpl->pCSGridAmb);
 	SafeRelease(m_pImpl->pCtx);
 	SafeRelease(m_pImpl->pDevice);
@@ -1651,6 +2234,7 @@ bool CGPULightBaker::Init(
 	const float closestMax[3],
 	const std::vector<SGpuClosestTreeNode> &closestNodes,
 	const std::vector<SGpuClosestPoly> &closestPolys,
+	const std::vector<SGpuVec4> &closestVerts,
 	std::string &outStatusMsg)
 {
 	Shutdown();
@@ -1770,6 +2354,7 @@ bool CGPULightBaker::Init(
 	};
 
 	if (!CompileCS(g_pszGridAmbientHLSL, "GridAmbCS", "CSGridAmbient", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridAmb) ||
+		!CompileCS(g_pszGridAmbientHLSL, "GridAmbCS", "CSResolveGridSamples", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridResolve) ||
 		!CompileCS(g_pszGridLightsHLSL, "GridLightsCS", "CSGridLights", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridLights) ||
 		!CompileCS(g_pszLightmapLightsHLSL, "LMLightsCS", "CSLightmapLights", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMLights) ||
 		!CompileCS(g_pszLightmapSunHLSL, "LMSunCS", "CSLightmapSun", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMSun))
@@ -1804,7 +2389,10 @@ bool CGPULightBaker::Init(
 		!pImpl->CreateStructuredSRV(ambientBVH.GetPolys().data(), ambientBVH.GetPolys().size(), sizeof(SGpuAmbientPoly), false, &pImpl->pAmbPolysBuf, &pImpl->pAmbPolysSRV) ||
 		!pImpl->CreateStructuredSRV(ambientBVH.GetVerts().data(), ambientBVH.GetVerts().size(), sizeof(SGpuVec4), false, &pImpl->pAmbVertsBuf, &pImpl->pAmbVertsSRV) ||
 		!pImpl->CreateStructuredSRV(closestNodes.data(), closestNodes.size(), sizeof(SGpuClosestTreeNode), false, &pImpl->pClosNodesBuf, &pImpl->pClosNodesSRV) ||
-		!pImpl->CreateStructuredSRV(closestPolys.data(), closestPolys.size(), sizeof(SGpuClosestPoly), false, &pImpl->pClosPolysBuf, &pImpl->pClosPolysSRV))
+		!pImpl->CreateStructuredSRV(closestPolys.data(), closestPolys.size(), sizeof(SGpuClosestPoly), false, &pImpl->pClosPolysBuf, &pImpl->pClosPolysSRV) ||
+		!pImpl->CreateStructuredSRV(closestVerts.data(), closestVerts.size(), sizeof(SGpuVec4), false, &pImpl->pClosVertsBuf, &pImpl->pClosVertsSRV) ||
+		!pImpl->CreateStructuredSRV(NULL, 0, sizeof(SGpuSolidWorld), false, &pImpl->pSolidWorldsBuf, &pImpl->pSolidWorldsSRV) ||
+		!pImpl->CreateStructuredSRV(NULL, 0, sizeof(SGpuSolidBSPNode), false, &pImpl->pSolidNodesBuf, &pImpl->pSolidNodesSRV))
 	{
 		outStatusMsg = "GPU LightBaker failed to upload scene BVH buffers; falling back to CPU";
 		Shutdown();
@@ -1842,6 +2430,195 @@ bool CGPULightBaker::UpdateLights(const std::vector<SGpuLight> &lights)
 	return true;
 }
 
+bool CGPULightBaker::UploadSolidBSP(
+	const std::vector<SGpuSolidWorld> &solidWorlds,
+	const std::vector<SGpuSolidBSPNode> &solidNodes)
+{
+	if (!m_bReady || !m_pImpl)
+	{
+		m_sLastError = "UploadSolidBSP: baker not ready";
+		return false;
+	}
+	if ((uint64_t)solidWorlds.size() * sizeof(SGpuSolidWorld) > (uint64_t)UINT32_MAX ||
+		(uint64_t)solidNodes.size() * sizeof(SGpuSolidBSPNode) > (uint64_t)UINT32_MAX)
+	{
+		m_sLastError = "UploadSolidBSP: buffer size exceeds uint32 limits";
+		return false;
+	}
+
+	ID3D11ShaderResourceView *pNewWorldsSRV = NULL;
+	ID3D11Buffer *pNewWorldsBuf = NULL;
+	ID3D11ShaderResourceView *pNewNodesSRV = NULL;
+	ID3D11Buffer *pNewNodesBuf = NULL;
+
+	if (!m_pImpl->CreateStructuredSRV(solidWorlds.data(), solidWorlds.size(), sizeof(SGpuSolidWorld), false, &pNewWorldsBuf, &pNewWorldsSRV) ||
+		!m_pImpl->CreateStructuredSRV(solidNodes.data(), solidNodes.size(), sizeof(SGpuSolidBSPNode), false, &pNewNodesBuf, &pNewNodesSRV))
+	{
+		SafeRelease(pNewWorldsSRV);
+		SafeRelease(pNewWorldsBuf);
+		SafeRelease(pNewNodesSRV);
+		SafeRelease(pNewNodesBuf);
+		m_sLastError = "UploadSolidBSP: failed to upload solid BSP buffers";
+		return false;
+	}
+
+	SafeRelease(m_pImpl->pSolidWorldsSRV);
+	SafeRelease(m_pImpl->pSolidWorldsBuf);
+	SafeRelease(m_pImpl->pSolidNodesSRV);
+	SafeRelease(m_pImpl->pSolidNodesBuf);
+	m_pImpl->pSolidWorldsBuf = pNewWorldsBuf;
+	m_pImpl->pSolidWorldsSRV = pNewWorldsSRV;
+	m_pImpl->pSolidNodesBuf = pNewNodesBuf;
+	m_pImpl->pSolidNodesSRV = pNewNodesSRV;
+	m_pImpl->numSolidWorlds = (uint32_t)solidWorlds.size();
+	m_pImpl->hasSolidBSP = true;
+	return true;
+}
+
+bool CGPULightBaker::HasSolidBSP() const
+{
+	return m_bReady && m_pImpl && m_pImpl->hasSolidBSP;
+}
+
+bool CGPULightBaker::ResolveGridSamples(
+	const float lookupStart[3],
+	const float blockSize[3],
+	const uint32_t lookupSize[3],
+	float *pOutPosXYZ,
+	uint8_t *pOutStates)
+{
+	if (!m_bReady || !m_pImpl || !m_pImpl->pCSGridResolve || !m_pImpl->hasSolidBSP)
+	{
+		m_sLastError = "ResolveGridSamples: GPU resolver not ready";
+		return false;
+	}
+
+	if (lookupSize[0] == 0 || lookupSize[1] == 0 || lookupSize[2] == 0)
+		return true;
+
+	const uint64_t xy64 = (uint64_t)lookupSize[0] * (uint64_t)lookupSize[1];
+	const uint64_t totalPoints64 = xy64 * (uint64_t)lookupSize[2];
+	const uint64_t maxSafeGridPoints = (uint64_t)(UINT32_MAX / 16u);
+	if (xy64 > maxSafeGridPoints || totalPoints64 > maxSafeGridPoints)
+	{
+		m_sLastError = "ResolveGridSamples: grid dimensions exceed uint32 limits";
+		return false;
+	}
+	const uint32_t totalPoints = (uint32_t)totalPoints64;
+	if (!pOutPosXYZ || !pOutStates)
+		return false;
+
+	const uint32_t k_nMaxResolveChunk = 131072;
+	if (!m_pImpl->EnsureOutputBuffers((std::min)(k_nMaxResolveChunk, totalPoints)))
+	{
+		m_sLastError = m_pImpl->lastError;
+		return false;
+	}
+
+	ID3D11DeviceContext *pCtx = m_pImpl->pCtx;
+	ID3D11ShaderResourceView *srvs[5] = {
+		m_pImpl->pClosNodesSRV,
+		m_pImpl->pClosPolysSRV,
+		m_pImpl->pSolidWorldsSRV,
+		m_pImpl->pSolidNodesSRV,
+		m_pImpl->pClosVertsSRV
+	};
+	pCtx->CSSetShaderResources(6, 5, srvs);
+	pCtx->CSSetUnorderedAccessViews(0, 1, &m_pImpl->pOutUAV, NULL);
+	pCtx->CSSetConstantBuffers(0, 1, &m_pImpl->pCBGrid);
+	pCtx->CSSetShader(m_pImpl->pCSGridResolve, NULL, 0);
+
+	LARGE_INTEGER qf;
+	QueryPerformanceFrequency(&qf);
+	uint32_t curChunk = (std::min)((uint32_t)32768, totalPoints);
+
+	for (uint32_t offset = 0; offset < totalPoints; )
+	{
+		const uint32_t chunkCount = (std::min)(curChunk, totalPoints - offset);
+
+		D3D11_MAPPED_SUBRESOURCE cbMap = {};
+		HRESULT hr = pCtx->Map(m_pImpl->pCBGrid, 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap);
+		if (FAILED(hr))
+		{
+			m_pImpl->RecordFail("MapCBGridResolve", hr, offset, chunkCount);
+			m_sLastError = m_pImpl->lastError;
+			return false;
+		}
+
+		CBGridParams *pCB = (CBGridParams*)cbMap.pData;
+		memcpy(pCB->g_LookupStart, lookupStart, sizeof(float) * 3);
+		pCB->g_SizeX = lookupSize[0];
+		memcpy(pCB->g_BlockSize, blockSize, sizeof(float) * 3);
+		pCB->g_SizeY = lookupSize[1];
+		memset(pCB->g_AmbientLight, 0, sizeof(float) * 3);
+		pCB->g_SizeZ = lookupSize[2];
+		memcpy(pCB->g_ClosestMin, m_pImpl->closestMin, sizeof(float) * 3);
+		pCB->g_TotalPoints = totalPoints;
+		memcpy(pCB->g_ClosestMax, m_pImpl->closestMax, sizeof(float) * 3);
+		pCB->g_NumLights = 0;
+		pCB->g_PointOffset = offset;
+		pCB->g_PointCount = chunkCount;
+		pCB->g_bClipLight = 0;
+		pCB->g_bAmbient = 0;
+		pCB->g_bVolumetricAmbient = 0;
+		pCB->g_HasClosestTree = m_pImpl->hasClosestTree ? 1u : 0u;
+		pCB->g_BricksX = 0;
+		pCB->g_BricksY = 0;
+		pCB->g_UseSamplePositions = 0;
+		pCB->g_NumSolidWorlds = m_pImpl->numSolidWorlds;
+		pCB->g_GridPad[0] = pCB->g_GridPad[1] = 0;
+		pCtx->Unmap(m_pImpl->pCBGrid, 0);
+
+		const uint32_t groups = (chunkCount + 63) / 64;
+		LARGE_INTEGER q0, q2;
+		QueryPerformanceCounter(&q0);
+		pCtx->Dispatch(groups, 1, 1);
+		pCtx->Flush();
+
+		D3D11_BOX srcBox = {};
+		srcBox.left = 0;
+		srcBox.right = chunkCount * sizeof(SGpuVec4);
+		srcBox.top = 0; srcBox.bottom = 1;
+		srcBox.front = 0; srcBox.back = 1;
+		pCtx->CopySubresourceRegion(m_pImpl->pOutStageBuf, 0, 0, 0, 0, m_pImpl->pOutUAVBuf, 0, &srcBox);
+
+		D3D11_MAPPED_SUBRESOURCE outMap = {};
+		hr = pCtx->Map(m_pImpl->pOutStageBuf, 0, D3D11_MAP_READ, 0, &outMap);
+		QueryPerformanceCounter(&q2);
+		if (FAILED(hr))
+		{
+			m_pImpl->RecordFail("MapGridResolveOut", hr, offset, totalPoints);
+			m_sLastError = m_pImpl->lastError;
+			return false;
+		}
+
+		const SGpuVec4 *pSrc = (const SGpuVec4*)outMap.pData;
+		float *pDstPos = pOutPosXYZ + (size_t)offset * 3;
+		uint8_t *pDstState = pOutStates + offset;
+		for (uint32_t i = 0; i < chunkCount; ++i)
+		{
+			pDstPos[i * 3 + 0] = pSrc[i].x;
+			pDstPos[i * 3 + 1] = pSrc[i].y;
+			pDstPos[i * 3 + 2] = pSrc[i].z;
+			pDstState[i] = (uint8_t)(pSrc[i].w + 0.5f);
+		}
+		pCtx->Unmap(m_pImpl->pOutStageBuf, 0);
+		offset += chunkCount;
+
+		const double chunkMs = (double)(q2.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+		if (chunkMs > 250.0 && curChunk > 256)
+			curChunk /= 2;
+		else if (chunkMs < 40.0 && curChunk < k_nMaxResolveChunk)
+			curChunk = (std::min)(curChunk * 2, k_nMaxResolveChunk);
+	}
+
+	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };
+	ID3D11ShaderResourceView *nullSRVs[5] = {};
+	pCtx->CSSetUnorderedAccessViews(0, 1, nullUAV, NULL);
+	pCtx->CSSetShaderResources(6, 5, nullSRVs);
+	return true;
+}
+
 bool CGPULightBaker::ComputeLightGrid(
 	const float lookupStart[3],
 	const float blockSize[3],
@@ -1851,14 +2628,24 @@ bool CGPULightBaker::ComputeLightGrid(
 	bool bAmbient,
 	bool bVolumetricAmbient,
 	const std::vector<SGpuLight> &gridLights,
-	float *pOutRGBFloats)
+	float *pOutRGBFloats,
+	const float *pSamplePositionsXYZ)
 {
 	if (!m_bReady || !m_pImpl)
 		return false;
 
-	const uint32_t totalPoints = lookupSize[0] * lookupSize[1] * lookupSize[2];
-	if (totalPoints == 0)
+	if (lookupSize[0] == 0 || lookupSize[1] == 0 || lookupSize[2] == 0)
 		return true;
+
+	const uint64_t xy64 = (uint64_t)lookupSize[0] * (uint64_t)lookupSize[1];
+	const uint64_t totalPoints64 = xy64 * (uint64_t)lookupSize[2];
+	const uint64_t maxSafeGridPoints = (uint64_t)(UINT32_MAX / 3u) - 1u;
+	if (xy64 > maxSafeGridPoints || totalPoints64 > maxSafeGridPoints)
+	{
+		m_sLastError = "ComputeLightGrid: grid dimensions exceed uint32 limits";
+		return false;
+	}
+	const uint32_t totalPoints = (uint32_t)totalPoints64;
 
 	if (!bAmbient && gridLights.empty())
 	{
@@ -1878,7 +2665,13 @@ bool CGPULightBaker::ComputeLightGrid(
 	std::vector<uint32_t> brickLights;
 	if (!gridLights.empty())
 	{
-		brickLights.reserve(totalBricks * 4);
+		struct SBrickBounds
+		{
+			float minX, minY, minZ;
+			float maxX, maxY, maxZ;
+		};
+		std::vector<SBrickBounds> brickBounds(totalBricks);
+
 		for (uint32_t bz = 0; bz < bricksZ; ++bz)
 		{
 			const uint32_t z0 = bz * k_nGridBrickSz;
@@ -1893,29 +2686,62 @@ bool CGPULightBaker::ComputeLightGrid(
 				const float bMinY = lookupStart[1] + y0 * blockSize[1];
 				const float bMaxY = lookupStart[1] + y1 * blockSize[1];
 
+				const uint32_t rowBrickBase = (bz * bricksY + by) * bricksX;
 				for (uint32_t bx = 0; bx < bricksX; ++bx)
 				{
 					const uint32_t x0 = bx * k_nGridBrickSz;
 					const uint32_t x1 = (std::min)(x0 + k_nGridBrickSz - 1, lookupSize[0] - 1);
-					const float bMinX = lookupStart[0] + x0 * blockSize[0];
-					const float bMaxX = lookupStart[0] + x1 * blockSize[0];
-
-					const uint32_t bIdx = (bz * bricksY + by) * bricksX + bx;
-					bricks[bIdx].lightStart = (uint32_t)brickLights.size();
-
-					for (uint32_t li = 0; li < (uint32_t)gridLights.size(); ++li)
-					{
-						const SGpuLight &l = gridLights[li];
-						if (DistPointToAABBSqr(l.posX, l.posY, l.posZ,
-							bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ) <= l.maxDistSqr)
-						{
-							brickLights.push_back(li);
-						}
-					}
-
-					bricks[bIdx].lightCount = (uint32_t)brickLights.size() - bricks[bIdx].lightStart;
+					SBrickBounds &bb = brickBounds[rowBrickBase + bx];
+					bb.minX = lookupStart[0] + x0 * blockSize[0];
+					bb.maxX = lookupStart[0] + x1 * blockSize[0];
+					bb.minY = bMinY;
+					bb.maxY = bMaxY;
+					bb.minZ = bMinZ;
+					bb.maxZ = bMaxZ;
 				}
 			}
+		}
+
+		if (pSamplePositionsXYZ)
+		{
+			const float *pSP = pSamplePositionsXYZ;
+			for (uint32_t pz = 0; pz < lookupSize[2]; ++pz)
+			{
+				const uint32_t bzBase = (pz / k_nGridBrickSz) * bricksY;
+				for (uint32_t py = 0; py < lookupSize[1]; ++py)
+				{
+					const uint32_t brickRowBase = (bzBase + (py / k_nGridBrickSz)) * bricksX;
+					for (uint32_t px = 0; px < lookupSize[0]; ++px, pSP += 3)
+					{
+						SBrickBounds &bb = brickBounds[brickRowBase + (px / k_nGridBrickSz)];
+						if (pSP[0] < bb.minX) bb.minX = pSP[0];
+						if (pSP[0] > bb.maxX) bb.maxX = pSP[0];
+						if (pSP[1] < bb.minY) bb.minY = pSP[1];
+						if (pSP[1] > bb.maxY) bb.maxY = pSP[1];
+						if (pSP[2] < bb.minZ) bb.minZ = pSP[2];
+						if (pSP[2] > bb.maxZ) bb.maxZ = pSP[2];
+					}
+				}
+			}
+		}
+
+		brickLights.reserve(totalBricks * 4);
+		for (uint32_t bIdx = 0; bIdx < totalBricks; ++bIdx)
+		{
+			const SBrickBounds &bb = brickBounds[bIdx];
+			bricks[bIdx].lightStart = (uint32_t)brickLights.size();
+
+			for (uint32_t li = 0; li < (uint32_t)gridLights.size(); ++li)
+			{
+				const SGpuLight &l = gridLights[li];
+				if (DistPointToAABBSqr(l.posX, l.posY, l.posZ,
+					bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ) <= l.maxDistSqr)
+				{
+					brickLights.push_back(li);
+				}
+			}
+
+			bricks[bIdx].lightCount = (uint32_t)brickLights.size() - bricks[bIdx].lightStart;
 		}
 	}
 
@@ -1926,8 +2752,12 @@ bool CGPULightBaker::ComputeLightGrid(
 		return false;
 	}
 
-	const uint32_t k_nMaxGridChunk = 4096;
-	if (!m_pImpl->EnsureOutputBuffers(k_nMaxGridChunk))
+	const uint32_t k_nMaxGridChunk = 131072;
+	std::vector<SGpuVec4> chunkSamples;
+	if (pSamplePositionsXYZ)
+		chunkSamples.resize((std::min)(k_nMaxGridChunk, totalPoints));
+	if (!m_pImpl->UploadDynamicArray("InitGridSamples", chunkSamples, &m_pImpl->pGridSamplesBuf, &m_pImpl->pGridSamplesSRV, &m_pImpl->gridSamplesCap) ||
+		!m_pImpl->EnsureOutputBuffers((std::min)(k_nMaxGridChunk, totalPoints)))
 	{
 		m_sLastError = m_pImpl->lastError;
 		return false;
@@ -1935,7 +2765,7 @@ bool CGPULightBaker::ComputeLightGrid(
 
 	ID3D11DeviceContext *pCtx = m_pImpl->pCtx;
 
-	ID3D11ShaderResourceView *srvs[10] = {
+	ID3D11ShaderResourceView *srvs[12] = {
 		m_pImpl->pSceneNodesSRV,
 		m_pImpl->pSceneTrisSRV,
 		m_pImpl->pLightsSRV,
@@ -1945,19 +2775,41 @@ bool CGPULightBaker::ComputeLightGrid(
 		m_pImpl->pClosNodesSRV,
 		m_pImpl->pClosPolysSRV,
 		m_pImpl->pBrickSRV,
-		m_pImpl->pBrickLightSRV
+		m_pImpl->pBrickLightSRV,
+		m_pImpl->pClosVertsSRV,
+		m_pImpl->pGridSamplesSRV
 	};
-	pCtx->CSSetShaderResources(0, 10, srvs);
+	pCtx->CSSetShaderResources(0, 12, srvs);
 	pCtx->CSSetUnorderedAccessViews(0, 1, &m_pImpl->pOutUAV, NULL);
 	pCtx->CSSetConstantBuffers(0, 1, &m_pImpl->pCBGrid);
 
 	LARGE_INTEGER qf;
 	QueryPerformanceFrequency(&qf);
-	uint32_t curChunk = k_nMaxGridChunk;
+	uint32_t curChunk = (std::min)((uint32_t)32768, totalPoints);
 
 	for (uint32_t offset = 0; offset < totalPoints; )
 	{
 		const uint32_t chunkCount = (std::min)(curChunk, totalPoints - offset);
+
+		if (pSamplePositionsXYZ)
+		{
+			chunkSamples.resize(chunkCount);
+			for (uint32_t i = 0; i < chunkCount; ++i)
+			{
+				const float *pSP = pSamplePositionsXYZ + ((size_t)offset + i) * 3;
+				chunkSamples[i].x = pSP[0];
+				chunkSamples[i].y = pSP[1];
+				chunkSamples[i].z = pSP[2];
+				chunkSamples[i].w = 0.0f;
+			}
+			if (!m_pImpl->UploadDynamicArray("UploadGridSamples", chunkSamples,
+				&m_pImpl->pGridSamplesBuf, &m_pImpl->pGridSamplesSRV, &m_pImpl->gridSamplesCap))
+			{
+				m_sLastError = m_pImpl->lastError;
+				return false;
+			}
+			pCtx->CSSetShaderResources(11, 1, &m_pImpl->pGridSamplesSRV);
+		}
 
 		D3D11_MAPPED_SUBRESOURCE cbMap = {};
 		HRESULT hr = pCtx->Map(m_pImpl->pCBGrid, 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap);
@@ -1987,6 +2839,9 @@ bool CGPULightBaker::ComputeLightGrid(
 		pCB->g_HasClosestTree = m_pImpl->hasClosestTree ? 1u : 0u;
 		pCB->g_BricksX = bricksX;
 		pCB->g_BricksY = bricksY;
+		pCB->g_UseSamplePositions = (pSamplePositionsXYZ != NULL) ? 1u : 0u;
+		pCB->g_NumSolidWorlds = 0;
+		pCB->g_GridPad[0] = pCB->g_GridPad[1] = 0;
 		pCtx->Unmap(m_pImpl->pCBGrid, 0);
 
 		const uint32_t groups = (chunkCount + 63) / 64;
@@ -2040,9 +2895,9 @@ bool CGPULightBaker::ComputeLightGrid(
 	}
 
 	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };
-	ID3D11ShaderResourceView *nullSRVs[10] = {};
+	ID3D11ShaderResourceView *nullSRVs[12] = {};
 	pCtx->CSSetUnorderedAccessViews(0, 1, nullUAV, NULL);
-	pCtx->CSSetShaderResources(0, 10, nullSRVs);
+	pCtx->CSSetShaderResources(0, 12, nullSRVs);
 	return true;
 }
 
@@ -2058,10 +2913,13 @@ bool CGPULightBaker::ComputeLightmapBatch(
 	const std::vector<SGpuEdgePoly> &edgePolys,
 	const std::vector<SGpuVec4> &edgePlanes,
 	uint32_t totalCells,
-	std::vector<SGpuVec4> &outCellColors)
+	std::vector<SGpuVec4> &outCellColors,
+	bool bSuperSample)
 {
 	if (!m_bReady || !m_pImpl || jobs.empty() || totalCells == 0)
 		return true;
+
+	const uint32_t outElemCount = bSuperSample ? (totalCells * 4u) : totalCells;
 
 	std::vector<SGpuVec4> defaultFilter;
 	const std::vector<SGpuVec4> *pUseFilter = &filterSamples;
@@ -2077,7 +2935,7 @@ bool CGPULightBaker::ComputeLightmapBatch(
 		!m_pImpl->UploadDynamicArray("UploadEdgePolys", edgePolys, &m_pImpl->pEdgePolyBuf, &m_pImpl->pEdgePolySRV, &m_pImpl->edgePolyCap) ||
 		!m_pImpl->UploadDynamicArray("UploadEdgePlanes", edgePlanes, &m_pImpl->pEdgePlaneBuf, &m_pImpl->pEdgePlaneSRV, &m_pImpl->edgePlaneCap) ||
 		!m_pImpl->UploadDynamicArray("UploadFilter", *pUseFilter, &m_pImpl->pFilterBuf, &m_pImpl->pFilterSRV, &m_pImpl->filterCap) ||
-		!m_pImpl->EnsureOutputBuffers(totalCells))
+		!m_pImpl->EnsureOutputBuffers(outElemCount))
 	{
 		m_sLastError = m_pImpl->lastError;
 		return false;
@@ -2135,7 +2993,8 @@ bool CGPULightBaker::ComputeLightmapBatch(
 		pCB->g_CellStart = cellStart;
 		pCB->g_CellCount = cellCount;
 		pCB->g_NumPolyJobs = (uint32_t)jobs.size();
-		pCB->g_Pad0 = pCB->g_Pad1 = pCB->g_Pad2 = 0;
+		pCB->g_SuperSample = bSuperSample ? 1u : 0u;
+		pCB->g_Pad1 = pCB->g_Pad2 = 0;
 		pCtx->Unmap(m_pImpl->pCBPoly, 0);
 
 		const uint32_t groups = (cellCount + 63) / 64;
@@ -2153,7 +3012,7 @@ bool CGPULightBaker::ComputeLightmapBatch(
 
 	D3D11_BOX srcBox = {};
 	srcBox.left = 0;
-	srcBox.right = totalCells * sizeof(SGpuVec4);
+	srcBox.right = outElemCount * sizeof(SGpuVec4);
 	srcBox.top = 0; srcBox.bottom = 1;
 	srcBox.front = 0; srcBox.back = 1;
 	pCtx->CopySubresourceRegion(m_pImpl->pOutStageBuf, 0, 0, 0, 0, m_pImpl->pOutUAVBuf, 0, &srcBox);
@@ -2162,13 +3021,13 @@ bool CGPULightBaker::ComputeLightmapBatch(
 	HRESULT hr = pCtx->Map(m_pImpl->pOutStageBuf, 0, D3D11_MAP_READ, 0, &outMap);
 	if (FAILED(hr))
 	{
-		m_pImpl->RecordFail("MapPolyOut", hr, totalCells, jobs.size());
+		m_pImpl->RecordFail("MapPolyOut", hr, outElemCount, jobs.size());
 		m_sLastError = m_pImpl->lastError;
 		return false;
 	}
 
-	outCellColors.resize(totalCells);
-	memcpy(outCellColors.data(), outMap.pData, totalCells * sizeof(SGpuVec4));
+	outCellColors.resize(outElemCount);
+	memcpy(outCellColors.data(), outMap.pData, outElemCount * sizeof(SGpuVec4));
 	pCtx->Unmap(m_pImpl->pOutStageBuf, 0);
 
 	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };

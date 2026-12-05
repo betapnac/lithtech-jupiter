@@ -163,6 +163,19 @@ public:
 	//this will determine if a light hits the sample point specified
 	bool	DoesLightHit(const CLightDef* pLight, const PVector& vPos, bool bClipLight, CLightBSPStack* pStack) const;
 
+	enum EGridSampleState
+	{
+		eGridSample_OpenAir = 0,
+		eGridSample_Resolved = 1,
+		eGridSample_UnresolvedSolid = 2
+	};
+
+	struct SLightGridSample
+	{
+		LTVector	m_vSamplePos;
+		uint8		m_nState;
+	};
+
 protected:
 
 	//generates a lighting grid based upon the table that is passed in. The Callee
@@ -252,7 +265,7 @@ protected:
 	void				GetLightDefs();
 	void				ClearLightDefs();
 
-	bool				ShouldBlockLight(CPreWorld *pWorld);
+	bool				ShouldBlockLight(const CPreWorld *pWorld) const;
 	bool				SetupWorldModels();
 
 	bool				LightTouchesPoly(CLightDef *pLight, CPrePoly *pPoly, const CFullLightMap* pLightMap);
@@ -323,7 +336,14 @@ protected:
 
  protected:
 
+	bool IsPointInWorldSolid(const LTVector &vPos) const;
+	void ResolveGridPointSample(const LTVector &vGridPos, SLightGridSample &outSample) const;
+	bool PrepareLightGridSamples(const LightTable &Dims);
+	void ClearGridSampleCache();
+	static void GridSamplePrepCB(void *pUser);
+
 	void BuildAmbientBVH();
+	void BuildLightSolidBSP();
 	void InitGPUBaker(const PrePolyArray &polyList);
 	void BuildGPULights(bool bOnlyGrid, std::vector<SGpuLight> &outLights) const;
 	uint32 CalcLightIndicesTouchingPoly(CPrePoly *pPoly, const CFullLightMap *pLightMap, uint32 *pLightIndices, uint32 nMaxListSize) const;
@@ -405,6 +425,18 @@ protected:
 	// Shared volumetric ambient BVH and D3D11 GPU compute raytracer.
 	CAmbientPolyBVH			m_AmbientBVH;
 	CGPULightBaker			m_GPUBaker;
+
+	// Flattened solid BSPs restricted to SURF_CLIPLIGHT geometry (shared by CPU & GPU sample prep).
+	std::vector<SGpuSolidWorld>		m_aLightSolidWorlds;
+	std::vector<SGpuSolidBSPNode>	m_aLightSolidNodes;
+
+	// Cached resolved sample positions so inside-solid grid points don't bake black.
+	bool					m_bHasGridSampleCache;
+	LTVector				m_CachedGridLookupStart;
+	LTVector				m_CachedGridBlockSize;
+	uint32					m_aCachedGridLookupSize[3];
+	std::vector<uint8>		m_aGridSampleStates;
+	std::vector<float>		m_aGridSamplePosFloats;
 
 };
 
