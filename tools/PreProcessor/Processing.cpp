@@ -176,7 +176,7 @@ void InitProcessOptions(CProcessorGlobs *pGlobs, const char* pszInputFile)
 	pGlobs->m_bObjectsOnly				= false;
 	pGlobs->m_bPortals					= true;
 	pGlobs->m_bCenterWorldAroundOrigin	= true;
-	pGlobs->m_nLMNumSamplesOnSide		= 1;
+	pGlobs->m_nLMNumSamplesOnSide		= 2;
 
 	LTStrCpy(pGlobs->m_ProjectDir, ".", sizeof(pGlobs->m_ProjectDir));
 	LTStrCpy(pGlobs->m_InputFile, pszInputFile, sizeof(pGlobs->m_InputFile));

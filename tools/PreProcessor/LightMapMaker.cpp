@@ -169,6 +169,15 @@ static inline PVector CalcLightSample(
 	return CalcLightSample(pLight, lightPos, lightDir, samplePos, fSampleScale, distSqr);
 }
 
+static inline uint8 RoundFloatToU8(float fVal)
+{
+	const float fClamped = LTCLAMP(fVal, 0.0f, 255.0f);
+	const int32 nRounded = (int32)(fClamped + 0.5f);
+	return (uint8)((nRounded > 255) ? 255 : nRounded);
+}
+
+static void InpaintSolidLightmapTexels(CFullLightMap &lm, const std::vector<uint8> &validMask);
+
 // -------------------------------------------------------------------------------- //
 // LMMWorld.
 // -------------------------------------------------------------------------------- //
@@ -2103,40 +2112,31 @@ void CLightMapMaker::ThreadCB(void *pUser)
 //the allocated filter with delete[]
 static PVector* CreateSubSampleFilter(uint32 nNumSamplesX, uint32 nNumSamplesY, uint32& nFilterSize)
 {
-	//the filter consists of a listing of XY values ranging from 0 to 1. This
-	//is then used as an offset from the lightmap pixel in order calculate lighting
+	// Generate a symmetric periodic [0, 1) x [0, 1) lattice so axis offsets
+	// (x/M, 0) and (0, y/M) are sampled uniformly without directional gaps.
+	const uint32 nSideX = (nNumSamplesX == 0 || nNumSamplesY == 0) ? 1u : (nNumSamplesX + 1u);
+	const uint32 nSideY = (nNumSamplesX == 0 || nNumSamplesY == 0) ? 1u : (nNumSamplesY + 1u);
 
+	nFilterSize = nSideX * nSideY;
 
-	//figure out how large this filter needs to be
-	nFilterSize = nNumSamplesX * nNumSamplesY + 1;
-
-	//first create the filter to contain the grid, plus one sample at the lightmap
-	//position
 	PVector* pvFilter = new PVector[nFilterSize];
-
-	//make sure this worked
 	if(pvFilter == NULL)
 	{
 		nFilterSize = 0;
 		return NULL;
 	}
 
-	//create the point exactly at the LM texel
-	pvFilter[0].Init(0, 0, 1);
-
-	//now create the grid that fills in the area to the right and below the lm texel
-	for(uint32 nCurrY = 0; nCurrY < nNumSamplesY; nCurrY++)
+	uint32 nOutIdx = 0;
+	for(uint32 nCurrY = 0; nCurrY < nSideY; nCurrY++)
 	{
-		for(uint32 nCurrX = 0; nCurrX < nNumSamplesX; nCurrX++)
+		const float fY = (float)nCurrY / (float)nSideY;
+		for(uint32 nCurrX = 0; nCurrX < nSideX; nCurrX++)
 		{
-			pvFilter[nCurrY * nNumSamplesX + nCurrX + 1].Init(
-				(float)(nCurrX + 1) / (nNumSamplesX + 1),
-				(float)(nCurrY + 1) / (nNumSamplesY + 1),
-				1);
+			const float fX = (float)nCurrX / (float)nSideX;
+			pvFilter[nOutIdx++].Init(fX, fY, 1.0f);
 		}
 	}
 
-	//give them back the new filter
 	return pvFilter;
 }
 
@@ -2755,6 +2755,13 @@ bool CLightMapMaker::ApplyLightsToPoly(
 	cEdgeCounts.clear();
 
 	CalcPolyEdgePlanes(pPoly, &cEdgePlanes, &cEdgeCounts);
+
+	const uint32 nTotalTexels = pLightMap->m_Width * pLightMap->m_Height;
+	std::vector<uint8> aValidMask(nTotalTexels, 1);
+	const bool bCheckSolid = bClipLight && !m_aLightSolidWorlds.empty();
+	const PReal fSolidProbeExtrude = LTMAX(g_pGlobs->m_fLMSampleExtrude, (PReal)0.05);
+	const LTVector &vPolyNorm = pPoly->Normal();
+	const LTPlane *pPolyPlane = pPoly->GetPlane();
 	
 	pCurMapPos = pLightMap->m_Map.GetArray();
 	for(y=0; y < pLightMap->m_Height; y++)
@@ -2763,18 +2770,39 @@ bool CLightMapMaker::ApplyLightsToPoly(
 		
 		for(x=0; x < pLightMap->m_Width; x++)
 		{
-			LTVector vResult = LightDirectionalPoint(
-				MovePointIntoPoly(uRayOrigin, cEdgePlanes, cEdgeCounts), uRayOrigin, pPoly, 
-				bSunlight, bClipLight, 
-				pLights, nNumLights, pStack);
+			const LTVector vIntersectPos = MovePointIntoPoly(uRayOrigin, cEdgePlanes, cEdgeCounts);
+			bool bInSolid = false;
+			if (bCheckSolid)
+			{
+				const LTVector vPlanePos = vIntersectPos - vPolyNorm * DIST_TO_PLANE(vIntersectPos, *pPolyPlane);
+				const LTVector vProbePos = vPlanePos + vPolyNorm * fSolidProbeExtrude;
+				bInSolid = IsPointInWorldSolid(vProbePos);
+			}
 
-			*pCurMapPos += vResult;
+			if (bInSolid)
+			{
+				aValidMask[y * pLightMap->m_Width + x] = 0;
+			}
+			else
+			{
+				LTVector vResult = LightDirectionalPoint(
+					vIntersectPos, uRayOrigin, pPoly, 
+					bSunlight, bClipLight, 
+					pLights, nNumLights, pStack);
+
+				*pCurMapPos += vResult;
+			}
 			
 			uRayOrigin += uVectorAdd;
 			++pCurMapPos;
 		}
 
 		vRayOrigin += vVectorAdd;
+	}
+
+	if (bCheckSolid)
+	{
+		InpaintSolidLightmapTexels(*pLightMap, aValidMask);
 	}
 
 	return true;
@@ -2849,8 +2877,7 @@ void NormalizeLightmap(CPreLightMap *pLightmap, const LTVector &vColor)
 	{
 		LTVector vLMColor((float)pCurData[0], (float)pCurData[1], (float)pCurData[2]);
 		float fIntensity = vLMColor.Dot(vColor);
-		fIntensity = LTCLAMP(fIntensity, 0.0f, 255.0f);
-		pCurData[0] = pCurData[1] = pCurData[2] = (uint8)fIntensity;
+		pCurData[0] = pCurData[1] = pCurData[2] = RoundFloatToU8(fIntensity);
 	}
 
 	// Re-compress it
@@ -2887,7 +2914,7 @@ bool CLightMapMaker::CalculateLightGroupLightGrid(const LightTable &Dims, const 
 	for (; pRawFinger != pRawEnd; ++pRawFinger, ++pCookedFinger)
 	{
 		float fIntensity = pRawFinger->Dot(vNormalizedColor);
-		*pCookedFinger = (uint8)LTCLAMP(fIntensity, 0.0f, 255.0f);
+		*pCookedFinger = RoundFloatToU8(fIntensity);
 	}
 
 	// Ok, we're done with the raw data now...
@@ -3060,8 +3087,7 @@ bool CLightMapMaker::CalculateLightGroupData(const LightTable &Dims, CLightBSPSt
 		for (; iCurRawSample != aRawLightData.end(); ++iCurRawSample)
 		{
 			float fIntensity = iCurRawSample->Dot(vNormalizedColor);
-			LTCLAMP(fIntensity, 0, 255);
-			uint8 nValue = (uint8)fIntensity;
+			uint8 nValue = RoundFloatToU8(fIntensity);
 			nMax = LTMAX(nMax, nValue);
 			aCookedLightData.push_back(nValue);
 		}
@@ -3755,9 +3781,9 @@ bool CLightMapMaker::ConvertMap( CFullLightMap *pIn, CPreLightMap *pOut )
 		for(uint32 u=0; u < pIn->m_Width; u++)
 		{
 			//convert the vector into a RGB888 in bytes
-			pCurOut[0] = (LM_DATA)LTCLAMP(pCurIn->x, 0.0f, 255.0f);
-			pCurOut[1] = (LM_DATA)LTCLAMP(pCurIn->y, 0.0f, 255.0f);
-			pCurOut[2] = (LM_DATA)LTCLAMP(pCurIn->z, 0.0f, 255.0f);
+			pCurOut[0] = (LM_DATA)RoundFloatToU8(pCurIn->x);
+			pCurOut[1] = (LM_DATA)RoundFloatToU8(pCurIn->y);
+			pCurOut[2] = (LM_DATA)RoundFloatToU8(pCurIn->z);
 			pCurOut += 3;
 
 			pCurIn++;
@@ -4156,14 +4182,154 @@ bool CLightMapMaker::DoesSunlightHit( const PVector& vPos, CLightBSPStack* pStac
 	return (Info.m_nFlags & LMPOLY_SKY) != 0;
 }
 
+// Fills texels whose sub-samples were completely buried inside solid geometry using
+// neighboring open-air texels of the same polygon (blocking bright leaks across sharp edges).
+static void InpaintSolidLightmapTexels(CFullLightMap &lm, const std::vector<uint8> &validMask)
+{
+	const uint32 w = lm.m_Width;
+	const uint32 h = lm.m_Height;
+	const uint32 nTotal = w * h;
+	if (nTotal == 0 || validMask.size() < nTotal)
+		return;
+
+	uint32 nValid = 0;
+	for (uint32 i = 0; i < nTotal; ++i)
+	{
+		if (validMask[i])
+			++nValid;
+	}
+	if (nValid == 0 || nValid == nTotal)
+		return;
+
+	std::vector<uint8> mask(validMask.begin(), validMask.begin() + nTotal);
+	std::vector<uint8> nextMask(mask);
+	std::vector<PVector> nextColors(nTotal);
+	PVector *pPixels = lm.m_Map.GetArray();
+	for (uint32 i = 0; i < nTotal; ++i)
+		nextColors[i] = pPixels[i];
+
+	static const int32 k_dx4[4] = { -1, 1, 0, 0 };
+	static const int32 k_dy4[4] = { 0, 0, -1, 1 };
+	static const int32 k_dx8[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
+	static const int32 k_dy8[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
+
+	auto CalcLuma = [](const PVector &c) -> float
+	{
+		return 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+	};
+
+	uint32 nRemaining = nTotal - nValid;
+	bool bAllowDiagonal = false;
+	while (nRemaining > 0)
+	{
+		bool bFilledAny = false;
+		const int32 *pDX = bAllowDiagonal ? k_dx8 : k_dx4;
+		const int32 *pDY = bAllowDiagonal ? k_dy8 : k_dy4;
+		const uint32 nDirCount = bAllowDiagonal ? 8u : 4u;
+
+		for (uint32 y = 0; y < h; ++y)
+		{
+			for (uint32 x = 0; x < w; ++x)
+			{
+				const uint32 idx = y * w + x;
+				if (mask[idx])
+					continue;
+
+				PVector aNbrs[8];
+				float aLumas[8];
+				uint32 nNbrs = 0;
+				float fMinL = FLT_MAX;
+				float fMaxL = -FLT_MAX;
+
+				for (uint32 d = 0; d < nDirCount; ++d)
+				{
+					const int32 nx = (int32)x + pDX[d];
+					const int32 ny = (int32)y + pDY[d];
+					if (nx < 0 || ny < 0 || nx >= (int32)w || ny >= (int32)h)
+						continue;
+					const uint32 nIdx = (uint32)ny * w + (uint32)nx;
+					if (!mask[nIdx])
+						continue;
+
+					const PVector &c = pPixels[nIdx];
+					const float l = CalcLuma(c);
+					aNbrs[nNbrs] = c;
+					aLumas[nNbrs] = l;
+					++nNbrs;
+					if (l < fMinL) fMinL = l;
+					if (l > fMaxL) fMaxL = l;
+				}
+
+				if (nNbrs == 0)
+					continue;
+
+				PVector vAvg(0.0f, 0.0f, 0.0f);
+				const float fSpread = fMaxL - fMinL;
+				if (fSpread <= 48.0f)
+				{
+					for (uint32 i = 0; i < nNbrs; ++i)
+						vAvg += aNbrs[i];
+					vAvg /= (float)nNbrs;
+				}
+				else
+				{
+					// Sharp lit-vs-shadow boundary under an obstacle: stick to the dark/shadow side
+					// so direct light does not bleed across thin walls or out behind pillars.
+					const float fCut = fMinL + fSpread * 0.35f;
+					uint32 nDarkCount = 0;
+					for (uint32 i = 0; i < nNbrs; ++i)
+					{
+						if (aLumas[i] <= fCut)
+						{
+							vAvg += aNbrs[i];
+							++nDarkCount;
+						}
+					}
+					if (nDarkCount > 0)
+						vAvg /= (float)nDarkCount;
+					else
+						vAvg = aNbrs[0];
+				}
+
+				nextColors[idx] = vAvg;
+				nextMask[idx] = 1;
+				--nRemaining;
+				bFilledAny = true;
+			}
+		}
+
+		if (bFilledAny)
+		{
+			for (uint32 i = 0; i < nTotal; ++i)
+			{
+				if (nextMask[i] && !mask[i])
+					pPixels[i] = nextColors[i];
+			}
+			mask = nextMask;
+			bAllowDiagonal = false;
+		}
+		else if (!bAllowDiagonal)
+		{
+			bAllowDiagonal = true;
+		}
+		else
+		{
+			break;
+		}
+	}
+}
+
 //runs through the list of samples, and adds the color to the output color
 //based upon a weighting formula
-static void GetContribution(LTVector* pvColors, LTVector* pvSamples, 
+static void GetContribution(LTVector* pvColors, const uint8* pValid, LTVector* pvSamples, 
 							uint32 nNumSamples, float fXOff, float fYOff,
 							LTVector& vColor, float& fTotalWeight)
 {
 	for(uint32 nCurrSample = 0; nCurrSample < nNumSamples; nCurrSample++)
 	{
+		if(pValid && !pValid[nCurrSample])
+			continue;
+
 		//get the position of this sample point
 		float fXPos = fabsf(pvSamples[nCurrSample].x + fXOff);
 		float fYPos = fabsf(pvSamples[nCurrSample].y + fYOff);
@@ -4280,6 +4446,13 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 		return false;
 	}
 
+	std::vector<uint8> aSBValid((size_t)nNumSamples * (size_t)(nLMWidth + 3), 1u);
+	std::vector<uint8> aTexelValid((size_t)nLMWidth * (size_t)nLMHeight, 1u);
+	const bool bCheckSolid = bClipLight && !m_aLightSolidWorlds.empty();
+	const PReal fSolidProbeExtrude = LTMAX(g_pGlobs->m_fLMSampleExtrude, (PReal)0.05);
+	const LTVector &vPolyNorm = pPoly->Normal();
+	const LTPlane *pPolyPlane = pPoly->GetPlane();
+
 	uint32 nGridSize = m_pWorld->GetLMGridSize(pPoly);
 
 	//the increments per lm texel in each direction
@@ -4332,14 +4505,31 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 												vRowInc * pvSampleList[nCurrSub].y;
 
 				//now we need to move the point onto the plane of the polygon
-				vSubPos -= pPoly->Normal() * DIST_TO_PLANE(vSubPos, *(pPoly->GetPlane()));
+				vSubPos -= vPolyNorm * DIST_TO_PLANE(vSubPos, *pPolyPlane);
 
-				//now we need to get the contribution
-				pvSBColor[nCurrentSample + nCurrSub] = 
-						LightDirectionalPoint(	MovePointIntoPoly(vSubPos, cEdgePlanes, cEdgeCounts), vSubPos,
-												pPoly, bApplySunLight, 
-												bClipLight, 
-												pLightList, nNumLights, pStack); 
+				const LTVector vIntersectPos = MovePointIntoPoly(vSubPos, cEdgePlanes, cEdgeCounts);
+				bool bSubInSolid = false;
+				if (bCheckSolid)
+				{
+					const LTVector vPlanePos = vIntersectPos - vPolyNorm * DIST_TO_PLANE(vIntersectPos, *pPolyPlane);
+					const LTVector vProbePos = vPlanePos + vPolyNorm * fSolidProbeExtrude;
+					bSubInSolid = IsPointInWorldSolid(vProbePos);
+				}
+
+				if (bSubInSolid)
+				{
+					aSBValid[nCurrentSample + nCurrSub] = 0u;
+					pvSBColor[nCurrentSample + nCurrSub].Init(0.0f, 0.0f, 0.0f);
+				}
+				else
+				{
+					aSBValid[nCurrentSample + nCurrSub] = 1u;
+					pvSBColor[nCurrentSample + nCurrSub] = 
+							LightDirectionalPoint(	vIntersectPos, vSubPos,
+													pPoly, bApplySunLight, 
+													bClipLight, 
+													pLightList, nNumLights, pStack); 
+				}
 				
 			}//end for subsample
 
@@ -4357,26 +4547,29 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 
 				//add the box to the upper left
 				uint32 nSample = nCurrX * nNumSamples;
-				GetContribution(&(pvSBColor[nSample]), pvSampleList, nNumSamples, -1, -1, vColor, fTotalWeight);
+				GetContribution(&(pvSBColor[nSample]), &(aSBValid[nSample]), pvSampleList, nNumSamples, -1, -1, vColor, fTotalWeight);
 				
 				//add the box above
 				nSample = (nCurrX + 1) * nNumSamples;
-				GetContribution(&(pvSBColor[nSample]), pvSampleList, nNumSamples, 0, -1, vColor, fTotalWeight);
+				GetContribution(&(pvSBColor[nSample]), &(aSBValid[nSample]), pvSampleList, nNumSamples, 0, -1, vColor, fTotalWeight);
 				
 				//add in the box to the left
-				GetContribution(&(pvSBColor[nPrevSample]), pvSampleList, nNumSamples, -1, 0, vColor, fTotalWeight);
+				GetContribution(&(pvSBColor[nPrevSample]), &(aSBValid[nPrevSample]), pvSampleList, nNumSamples, -1, 0, vColor, fTotalWeight);
 			
 				//now we add up the current square
-				GetContribution(&(pvSBColor[nCurrentSample]), pvSampleList, nNumSamples, 0, 0, vColor, fTotalWeight);
+				GetContribution(&(pvSBColor[nCurrentSample]), &(aSBValid[nCurrentSample]), pvSampleList, nNumSamples, 0, 0, vColor, fTotalWeight);
 
 				//now we need to normalize the light
-				if(fTotalWeight > 0.0f)
+				if(fTotalWeight > 1e-6f)
 				{
 					vColor /= fTotalWeight;
+					*pCurrTexel += vColor;
+					aTexelValid[(size_t)nCurrY * (size_t)nLMWidth + (size_t)nCurrX] = 1u;
 				}
-
-				//now we can set the lm texel 
-				*pCurrTexel += vColor;
+				else
+				{
+					aTexelValid[(size_t)nCurrY * (size_t)nLMWidth + (size_t)nCurrX] = 0u;
+				}
 
 				//move onto the next texel
 				pCurrTexel++;
@@ -4390,6 +4583,8 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 				{
 					pvSBColor[nCurrX * nNumSamples + nSample] =
 						pvSBColor[nPrevSample + nSample];
+					aSBValid[nCurrX * nNumSamples + nSample] =
+						aSBValid[nPrevSample + nSample];
 				}
 			}
 
@@ -4410,6 +4605,8 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 			{
 				pvSBColor[nCurrX * nNumSamples + nSample] =
 					pvSBColor[nCurrentSample + nSample];
+				aSBValid[nCurrX * nNumSamples + nSample] =
+					aSBValid[nCurrentSample + nSample];
 			}
 		}
 
@@ -4417,6 +4614,11 @@ bool CLightMapMaker::ThreadLightPolySuperSample(uint32 nPolyIndex, uint32 nNumSa
 		vRowStart += vRowInc;
 
 	}//end for Y
+
+	if (bCheckSolid)
+	{
+		InpaintSolidLightmapTexels(*pLightMap, aTexelValid);
+	}
 
 	// Convert..
 	FinishLightMap(nPolyIndex, pLightMap);
@@ -4925,7 +5127,6 @@ namespace
 		const std::vector<SBatchPolyMeta> *pMeta;
 		const std::vector<SGpuVec4> *pCellColors;
 		bool bSuperSample;
-		float invSuperSampleWeight;
 		uint32 nextIdx;
 		void *pCS;
 	};
@@ -4952,34 +5153,56 @@ void CLightMapMaker::BatchFinishCB(void *pUser)
 
 		const SGpuVec4 *pCells = &(*pState->pCellColors)[pState->bSuperSample ? (meta.cellOffset * 4u) : meta.cellOffset];
 		PVector *pOut = workerLM.m_Map.GetArray();
+		const uint32 nTotalTexels = meta.lmWidth * meta.lmHeight;
+		std::vector<uint8> aValidMask(nTotalTexels, 1u);
 
 		for (uint32 y = 0; y < meta.lmHeight; ++y)
 		{
 			for (uint32 x = 0; x < meta.lmWidth; ++x)
 			{
+				const uint32 dstIdx = y * meta.lmWidth + x;
 				if (pState->bSuperSample)
 				{
 					const SGpuVec4 &c00 = pCells[((y * meta.gridW + x) * 4u) + 3u];
 					const SGpuVec4 &c10 = pCells[((y * meta.gridW + (x + 1)) * 4u) + 2u];
 					const SGpuVec4 &c01 = pCells[(((y + 1) * meta.gridW + x) * 4u) + 1u];
 					const SGpuVec4 &c11 = pCells[(((y + 1) * meta.gridW + (x + 1)) * 4u) + 0u];
-					const float invW = pState->invSuperSampleWeight;
-					pOut[y * meta.lmWidth + x].Init(
-						meta.fillColor.x + invW * (c00.x + c10.x + c01.x + c11.x),
-						meta.fillColor.y + invW * (c00.y + c10.y + c01.y + c11.y),
-						meta.fillColor.z + invW * (c00.z + c10.z + c01.z + c11.z));
+					const float wTotal = c00.w + c10.w + c01.w + c11.w;
+					if (wTotal > 1e-6f)
+					{
+						const float invW = 1.0f / wTotal;
+						pOut[dstIdx].Init(
+							meta.fillColor.x + invW * (c00.x + c10.x + c01.x + c11.x),
+							meta.fillColor.y + invW * (c00.y + c10.y + c01.y + c11.y),
+							meta.fillColor.z + invW * (c00.z + c10.z + c01.z + c11.z));
+					}
+					else
+					{
+						pOut[dstIdx] = meta.fillColor;
+						aValidMask[dstIdx] = 0u;
+					}
 				}
 				else
 				{
 					const SGpuVec4 &c = pCells[y * meta.gridW + x];
-					pOut[y * meta.lmWidth + x].Init(
-						meta.fillColor.x + c.x,
-						meta.fillColor.y + c.y,
-						meta.fillColor.z + c.z);
+					if (c.w > 1e-6f)
+					{
+						const float invW = 1.0f / c.w;
+						pOut[dstIdx].Init(
+							meta.fillColor.x + invW * c.x,
+							meta.fillColor.y + invW * c.y,
+							meta.fillColor.z + invW * c.z);
+					}
+					else
+					{
+						pOut[dstIdx] = meta.fillColor;
+						aValidMask[dstIdx] = 0u;
+					}
 				}
 			}
 		}
 
+		InpaintSolidLightmapTexels(workerLM, aValidMask);
 		pState->pMaker->FinishLightMap(meta.iPoly, &workerLM);
 	}
 }
@@ -5026,23 +5249,6 @@ bool CLightMapMaker::CalculateLightFrameGPU()
 	const float sunDir[3] = { m_SunLightDir.x, m_SunLightDir.y, m_SunLightDir.z };
 	const float sunColor[3] = { m_SunLightInner.x, m_SunLightInner.y, m_SunLightInner.z };
 
-	float totalTentWeight = 0.0f;
-	if (bSuperSample)
-	{
-		for (size_t i = 0; i < filterSamples.size(); ++i)
-		{
-			const float sx = filterSamples[i].x;
-			const float sy = filterSamples[i].y;
-			const float sz = filterSamples[i].z;
-			const float w0 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx),        fabsf(sy)))        * sz;
-			const float w1 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx - 1.0f), fabsf(sy)))        * sz;
-			const float w2 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx),        fabsf(sy - 1.0f))) * sz;
-			const float w3 = LTMAX(0.0f, 1.0f - LTMAX(fabsf(sx - 1.0f), fabsf(sy - 1.0f))) * sz;
-			totalTentWeight += (w0 + w1 + w2 + w3);
-		}
-	}
-	const float invSuperSampleWeight = (totalTentWeight > 0.0f) ? (1.0f / totalTentWeight) : 0.0f;
-
 	const uint32 k_nMaxBatchPolies = 2048;
 	const uint32 k_nMaxBatchCells = bSuperSample ? 131072u : 524288u;
 	const uint32 k_nMaxBatchEdgePolys = 524288;
@@ -5082,7 +5288,6 @@ bool CLightMapMaker::CalculateLightFrameGPU()
 		finState.pMeta = &batchMeta;
 		finState.pCellColors = &outCellColors;
 		finState.bSuperSample = bSuperSample;
-		finState.invSuperSampleWeight = invSuperSampleWeight;
 		finState.nextIdx = 0;
 		finState.pCS = m_ThreadCS;
 

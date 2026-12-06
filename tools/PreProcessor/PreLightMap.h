@@ -43,6 +43,12 @@
 		bool			Compress(uint32 width, uint32 height, LM_DATA *pData);
 		// Initialize with near-lossless bounded RLE delta tolerance (0 = strict lossless).
 		bool			CompressTolerant(uint32 width, uint32 height, LM_DATA *pData, uint32 maxChannelDelta);
+		// Adopt a pre-encoded RLE buffer directly into this lightmap.
+		bool			SetCompressedData(uint32 width, uint32 height, const uint8 *pCompressed, uint32 dataLen);
+
+		// Encode 24-bit RGB888 buffer into scratchBuf (resized to >= LIGHTMAP_MAX_DATA_SIZE if needed).
+		static bool		EncodeRLE(uint32 width, uint32 height, const LM_DATA *pData, uint32 maxChannelDelta,
+							std::vector<uint8> &scratchBuf, uint32 &outLen);
 
 		// Downsamples an RGB888 lightmap to the smallest resolution whose bilinear upsample stays within near-lossless error bounds.
 		static bool		ComputeAdaptiveDownsample(const LM_DATA *pSrcRGB, uint32 srcW, uint32 srcH,

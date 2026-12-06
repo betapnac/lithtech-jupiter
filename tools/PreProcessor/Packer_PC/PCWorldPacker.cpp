@@ -532,7 +532,7 @@ static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 
 
 				// Output the run span...
 				uint8 runColor[3];
-				runTracker.GetMidpoint(runColor);
+				runTracker.GetBoundedMean(runColor, k_nLightGridMaxDelta);
 				LightGrid_OutputSpan(iPass,true, nRunLen, runColor, file, &outLen);
 				x -= nRunLen;
 		
@@ -601,9 +601,9 @@ static bool SaveFastLight_LightGrid(CPreMainWorld* pMainWorld, CAbstractIO &file
 			const uint64 nRowOffset = (uint64)z * nSlice64 + (uint64)y * nSizeX;
 			for (uint32 x = 0; x < nSizeX; ++x) {
 				const uint32 iIndex = (uint32)(nRowOffset + x);
-				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].x, 0.0f, 255.0f); ++pDat;
-				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].y, 0.0f, 255.0f); ++pDat;
-				*pDat = (uint8)LTCLAMP(pMainWorld->m_pLightGrid[iIndex].z, 0.0f, 255.0f); ++pDat; } } } 
+				*pDat = (uint8)(LTCLAMP(pMainWorld->m_pLightGrid[iIndex].x, 0.0f, 255.0f) + 0.5f); ++pDat;
+				*pDat = (uint8)(LTCLAMP(pMainWorld->m_pLightGrid[iIndex].y, 0.0f, 255.0f) + 0.5f); ++pDat;
+				*pDat = (uint8)(LTCLAMP(pMainWorld->m_pLightGrid[iIndex].z, 0.0f, 255.0f) + 0.5f); ++pDat; } } } 
 				//file.Write(&r,sizeof(uint8)); file.Write(&g,sizeof(uint8)); file.Write(&b,sizeof(uint8)); } } } 
 
 	bool bSaved = LightGrid_SaveCompressed(pLightData, nSizeX, nSizeY, nSizeZ, file);

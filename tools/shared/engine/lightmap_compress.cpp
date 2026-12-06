@@ -114,8 +114,9 @@ static LTBOOL CompressLMDataInternal(const uint8 *pData,
 			}
 		}
 
-		//see if we hit a run
-		if(nRunLen >= 2)
+		// Don't interrupt an active raw span under tolerant RLE just to emit a 2-pixel run (saves <=1 byte).
+		const uint32 nMinRunLen = (maxChannelDelta > 0u && nSpanLen > 0u && nSpanLen <= 125u) ? 3u : 2u;
+		if(nRunLen >= nMinRunLen)
 		{
 			//we hit a run
 			//output the old span if we had one
@@ -132,7 +133,7 @@ static LTBOOL CompressLMDataInternal(const uint8 *pData,
 			else
 			{
 				uint8 runColor[3];
-				runTracker.GetMidpoint(runColor);
+				runTracker.GetBoundedMean(runColor, maxChannelDelta);
 				OutputSpan(true, nRunLen, runColor, pOutPos);
 			}
 			

@@ -89,7 +89,7 @@ bool CPreProcPackerImpl::RequestUserOptions(IPackerUI* pUI)
 	pUI->CreateProperty(CPackerBoolProperty("Shadows", true, "If lights should be blocked by objects, causing shadows in a level"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("VertexLightingOnly", false, "If only lighting values should be taken at vertices. This effectivly disables all lightmapping"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("SuperSample", true, "Specifies that lighting should be done through supersampling, causing multiple samples to be taken per lightmap texel"), PROPTAB_COMMON);
-	pUI->CreateProperty(CPackerRealProperty("NumSamples", 1, true, 0, 9, "Specifies the number of samples that should be taken per lightmap texel"), PROPTAB_COMMON);
+	pUI->CreateProperty(CPackerRealProperty("NumSamples", 2, true, 0, 9, "Specifies the number of samples that should be taken per lightmap texel"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("UseGPU", true, "Use Direct3D 11 Compute Shader GPU acceleration for lighting (auto-falls back to CPU if unavailable)"), PROPTAB_COMMON);
 
 	//------------------------------------------------------------------

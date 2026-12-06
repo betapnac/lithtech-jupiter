@@ -94,7 +94,7 @@ namespace
 
 		uint32_t g_NumPolyJobs;
 		uint32_t g_SuperSample;
-		uint32_t g_Pad1;
+		uint32_t g_NumSolidWorlds;
 		uint32_t g_Pad2;
 	};
 
@@ -1148,6 +1148,21 @@ struct EdgePoly {
 	uint numPlanes;
 };
 
+struct SolidWorld {
+	float3 bMin;
+	uint rootNode;
+	float3 bMax;
+	uint bCheckAABB;
+};
+
+struct SolidBSPNode {
+	float3 normal;
+	float dist;
+	uint frontChild;
+	uint backChild;
+	uint2 pad;
+};
+
 cbuffer CBPolyParams : register(b0) {
 	float3 g_SunDir;
 	float g_SunRayLength;
@@ -1162,20 +1177,45 @@ cbuffer CBPolyParams : register(b0) {
 
 	uint g_NumPolyJobs;
 	uint g_SuperSample;
-	uint g_Pad1;
+	uint g_NumSolidWorlds;
 	uint g_Pad2;
 };
 
-StructuredBuffer<BVHNode>   g_SceneNodes      : register(t0);
-StructuredBuffer<BVHTri>    g_SceneTris       : register(t1);
-StructuredBuffer<GpuLight>  g_Lights          : register(t2);
-StructuredBuffer<PolyJob>   g_PolyJobs        : register(t3);
-StructuredBuffer<uint>      g_PolyLightIdx    : register(t4);
-StructuredBuffer<EdgePoly>  g_EdgePolys       : register(t5);
-StructuredBuffer<float4>    g_EdgePlanes      : register(t6);
-StructuredBuffer<float4>    g_FilterSamples   : register(t7);
+StructuredBuffer<BVHNode>      g_SceneNodes      : register(t0);
+StructuredBuffer<BVHTri>       g_SceneTris       : register(t1);
+StructuredBuffer<GpuLight>     g_Lights          : register(t2);
+StructuredBuffer<PolyJob>      g_PolyJobs        : register(t3);
+StructuredBuffer<uint>         g_PolyLightIdx    : register(t4);
+StructuredBuffer<EdgePoly>     g_EdgePolys       : register(t5);
+StructuredBuffer<float4>       g_EdgePlanes      : register(t6);
+StructuredBuffer<float4>       g_FilterSamples   : register(t7);
+StructuredBuffer<SolidWorld>   g_SolidWorlds     : register(t8);
+StructuredBuffer<SolidBSPNode> g_SolidNodes      : register(t9);
 
-RWStructuredBuffer<float4>  g_OutColors       : register(u0);
+RWStructuredBuffer<float4>     g_OutColors       : register(u0);
+
+bool IsPointInWorldSolidGPU(float3 vPos) {
+	[loop]
+	for (uint wi = 0; wi < g_NumSolidWorlds; ++wi) {
+		SolidWorld sw = g_SolidWorlds[wi];
+		if (sw.bCheckAABB != 0u) {
+			if (vPos.x < sw.bMin.x || vPos.x > sw.bMax.x ||
+				vPos.y < sw.bMin.y || vPos.y > sw.bMax.y ||
+				vPos.z < sw.bMin.z || vPos.z > sw.bMax.z)
+				continue;
+		}
+		uint nodeIdx = sw.rootNode;
+		[loop]
+		for (uint step = 0u; step < 16384u && nodeIdx < 0xFFFFFFFEu; ++step) {
+			SolidBSPNode bn = g_SolidNodes[nodeIdx];
+			float fDot = dot(bn.normal, vPos) - bn.dist;
+			nodeIdx = (fDot >= 0.0f) ? bn.frontChild : bn.backChild;
+		}
+		if (nodeIdx == 0xFFFFFFFFu)
+			return true;
+	}
+	return false;
+}
 
 float3 MakeSafeInvDir(float3 d) {
 	return float3(
@@ -1415,6 +1455,10 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 	float3 sumQ1 = float3(0.0f, 0.0f, 0.0f);
 	float3 sumQ2 = float3(0.0f, 0.0f, 0.0f);
 	float3 sumQ3 = float3(0.0f, 0.0f, 0.0f);
+	float wValid0 = 0.0f;
+	float wValid1 = 0.0f;
+	float wValid2 = 0.0f;
+	float wValid3 = 0.0f;
 
 	[loop]
 	for (uint s = 0; s < g_NumFilterSamples; ++s) {
@@ -1423,7 +1467,13 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 		vLightPos -= job.norm * (dot(job.norm, vLightPos) - job.planeDist);
 
 		float3 vIntersectPos = MovePointIntoPolyGPU(vLightPos, job.edgePolyStart, job.edgePolyCount);
-		float3 vSamplePos = vIntersectPos - job.norm * (dot(job.norm, vIntersectPos) - job.planeDist) + job.norm * g_LMSampleExtrude;
+		float3 vPlanePos = vIntersectPos - job.norm * (dot(job.norm, vIntersectPos) - job.planeDist);
+		if (job.clipLight != 0u && g_NumSolidWorlds != 0u) {
+			float3 vProbePos = vPlanePos + job.norm * max(g_LMSampleExtrude, 0.05f);
+			if (IsPointInWorldSolidGPU(vProbePos))
+				continue;
+		}
+		float3 vSamplePos = vPlanePos + job.norm * g_LMSampleExtrude;
 		float3 vSampleColor = float3(0.0f, 0.0f, 0.0f);
 
 		[loop]
@@ -1491,10 +1541,10 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 
 		if (g_SuperSample != 0) {
 			float4 w = CalcTentWeights(samp.x, samp.y, samp.z);
-			sumQ0 += vSampleColor * w.x;
-			sumQ1 += vSampleColor * w.y;
-			sumQ2 += vSampleColor * w.z;
-			sumQ3 += vSampleColor * w.w;
+			sumQ0 += vSampleColor * w.x; wValid0 += w.x;
+			sumQ1 += vSampleColor * w.y; wValid1 += w.y;
+			sumQ2 += vSampleColor * w.z; wValid2 += w.z;
+			sumQ3 += vSampleColor * w.w; wValid3 += w.w;
 		} else {
 			sumColor += vSampleColor * samp.z;
 			sumWeight += samp.z;
@@ -1503,15 +1553,12 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 
 	if (g_SuperSample != 0) {
 		uint baseIdx = globalCell * 4u;
-		g_OutColors[baseIdx + 0u] = float4(sumQ0, 0.0f);
-		g_OutColors[baseIdx + 1u] = float4(sumQ1, 0.0f);
-		g_OutColors[baseIdx + 2u] = float4(sumQ2, 0.0f);
-		g_OutColors[baseIdx + 3u] = float4(sumQ3, 0.0f);
+		g_OutColors[baseIdx + 0u] = float4(sumQ0, wValid0);
+		g_OutColors[baseIdx + 1u] = float4(sumQ1, wValid1);
+		g_OutColors[baseIdx + 2u] = float4(sumQ2, wValid2);
+		g_OutColors[baseIdx + 3u] = float4(sumQ3, wValid3);
 	} else {
-		if (sumWeight > 0.0f)
-			sumColor /= sumWeight;
-
-		g_OutColors[globalCell] = float4(sumColor, 0.0f);
+		g_OutColors[globalCell] = float4(sumColor, sumWeight);
 	}
 }
 )HLSL";
@@ -1557,6 +1604,21 @@ struct EdgePoly {
 	uint numPlanes;
 };
 
+struct SolidWorld {
+	float3 bMin;
+	uint rootNode;
+	float3 bMax;
+	uint bCheckAABB;
+};
+
+struct SolidBSPNode {
+	float3 normal;
+	float dist;
+	uint frontChild;
+	uint backChild;
+	uint2 pad;
+};
+
 cbuffer CBPolyParams : register(b0) {
 	float3 g_SunDir;
 	float g_SunRayLength;
@@ -1571,18 +1633,43 @@ cbuffer CBPolyParams : register(b0) {
 
 	uint g_NumPolyJobs;
 	uint g_SuperSample;
-	uint g_Pad1;
+	uint g_NumSolidWorlds;
 	uint g_Pad2;
 };
 
-StructuredBuffer<BVHNode>   g_SceneNodes    : register(t0);
-StructuredBuffer<BVHTri>    g_SceneTris     : register(t1);
-StructuredBuffer<PolyJob>   g_PolyJobs      : register(t3);
-StructuredBuffer<EdgePoly>  g_EdgePolys     : register(t5);
-StructuredBuffer<float4>    g_EdgePlanes    : register(t6);
-StructuredBuffer<float4>    g_FilterSamples : register(t7);
+StructuredBuffer<BVHNode>      g_SceneNodes    : register(t0);
+StructuredBuffer<BVHTri>       g_SceneTris     : register(t1);
+StructuredBuffer<PolyJob>      g_PolyJobs      : register(t3);
+StructuredBuffer<EdgePoly>     g_EdgePolys     : register(t5);
+StructuredBuffer<float4>       g_EdgePlanes    : register(t6);
+StructuredBuffer<float4>       g_FilterSamples : register(t7);
+StructuredBuffer<SolidWorld>   g_SolidWorlds   : register(t8);
+StructuredBuffer<SolidBSPNode> g_SolidNodes    : register(t9);
 
-RWStructuredBuffer<float4>  g_OutColors     : register(u0);
+RWStructuredBuffer<float4>     g_OutColors     : register(u0);
+
+bool IsPointInWorldSolidGPU(float3 vPos) {
+	[loop]
+	for (uint wi = 0; wi < g_NumSolidWorlds; ++wi) {
+		SolidWorld sw = g_SolidWorlds[wi];
+		if (sw.bCheckAABB != 0u) {
+			if (vPos.x < sw.bMin.x || vPos.x > sw.bMax.x ||
+				vPos.y < sw.bMin.y || vPos.y > sw.bMax.y ||
+				vPos.z < sw.bMin.z || vPos.z > sw.bMax.z)
+				continue;
+		}
+		uint nodeIdx = sw.rootNode;
+		[loop]
+		for (uint step = 0u; step < 16384u && nodeIdx < 0xFFFFFFFEu; ++step) {
+			SolidBSPNode bn = g_SolidNodes[nodeIdx];
+			float fDot = dot(bn.normal, vPos) - bn.dist;
+			nodeIdx = (fDot >= 0.0f) ? bn.frontChild : bn.backChild;
+		}
+		if (nodeIdx == 0xFFFFFFFFu)
+			return true;
+	}
+	return false;
+}
 
 float3 MakeSafeInvDir(float3 d) {
 	return float3(
@@ -1838,6 +1925,10 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 	float3 sumQ1 = float3(0.0f, 0.0f, 0.0f);
 	float3 sumQ2 = float3(0.0f, 0.0f, 0.0f);
 	float3 sumQ3 = float3(0.0f, 0.0f, 0.0f);
+	float wValid0 = 0.0f;
+	float wValid1 = 0.0f;
+	float wValid2 = 0.0f;
+	float wValid3 = 0.0f;
 
 	[loop]
 	for (uint s = 0; s < g_NumFilterSamples; ++s) {
@@ -1846,14 +1937,24 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 		vLightPos -= job.norm * (dot(job.norm, vLightPos) - job.planeDist);
 
 		float3 vIntersectPos = MovePointIntoPolyGPU(vLightPos, job.edgePolyStart, job.edgePolyCount);
-		float3 vSamplePos = vIntersectPos - job.norm * (dot(job.norm, vIntersectPos) - job.planeDist) + job.norm * g_LMSampleExtrude;
+		float3 vPlanePos = vIntersectPos - job.norm * (dot(job.norm, vIntersectPos) - job.planeDist);
+		if (job.clipLight != 0u && g_NumSolidWorlds != 0u) {
+			float3 vProbePos = vPlanePos + job.norm * max(g_LMSampleExtrude, 0.05f);
+			if (IsPointInWorldSolidGPU(vProbePos))
+				continue;
+		}
+		float3 vSamplePos = vPlanePos + job.norm * g_LMSampleExtrude;
 
 		float3 sunStart = vSamplePos - g_SunDir * job.lightPenScale;
 		float3 sunEnd = sunStart - g_SunDir * g_SunRayLength;
 		bool bSunLit = TraceSceneClosestSky(sunStart, sunEnd);
 		if (g_SuperSample != 0) {
+			float4 w = CalcTentWeights(samp.x, samp.y, samp.z);
+			wValid0 += w.x;
+			wValid1 += w.y;
+			wValid2 += w.z;
+			wValid3 += w.w;
 			if (bSunLit) {
-				float4 w = CalcTentWeights(samp.x, samp.y, samp.z);
 				sumQ0 += sunContrib * w.x;
 				sumQ1 += sunContrib * w.y;
 				sumQ2 += sunContrib * w.z;
@@ -1869,15 +1970,12 @@ void CSLightmapSun(uint3 DTid : SV_DispatchThreadID) {
 
 	if (g_SuperSample != 0) {
 		uint baseIdx = globalCell * 4u;
-		g_OutColors[baseIdx + 0u] += float4(sumQ0, 0.0f);
-		g_OutColors[baseIdx + 1u] += float4(sumQ1, 0.0f);
-		g_OutColors[baseIdx + 2u] += float4(sumQ2, 0.0f);
-		g_OutColors[baseIdx + 3u] += float4(sumQ3, 0.0f);
+		g_OutColors[baseIdx + 0u] = float4(g_OutColors[baseIdx + 0u].xyz + sumQ0, wValid0);
+		g_OutColors[baseIdx + 1u] = float4(g_OutColors[baseIdx + 1u].xyz + sumQ1, wValid1);
+		g_OutColors[baseIdx + 2u] = float4(g_OutColors[baseIdx + 2u].xyz + sumQ2, wValid2);
+		g_OutColors[baseIdx + 3u] = float4(g_OutColors[baseIdx + 3u].xyz + sumQ3, wValid3);
 	} else {
-		if (sumWeight > 0.0f)
-			sumColor /= sumWeight;
-
-		g_OutColors[globalCell] += float4(sumColor, 0.0f);
+		g_OutColors[globalCell] = float4(g_OutColors[globalCell].xyz + sumColor, sumWeight);
 	}
 }
 )HLSL";
@@ -2943,7 +3041,7 @@ bool CGPULightBaker::ComputeLightmapBatch(
 
 	ID3D11DeviceContext *pCtx = m_pImpl->pCtx;
 
-	ID3D11ShaderResourceView *srvs[8] = {
+	ID3D11ShaderResourceView *srvs[10] = {
 		m_pImpl->pSceneNodesSRV,
 		m_pImpl->pSceneTrisSRV,
 		m_pImpl->pLightsSRV,
@@ -2951,9 +3049,11 @@ bool CGPULightBaker::ComputeLightmapBatch(
 		m_pImpl->pPolyLightSRV,
 		m_pImpl->pEdgePolySRV,
 		m_pImpl->pEdgePlaneSRV,
-		m_pImpl->pFilterSRV
+		m_pImpl->pFilterSRV,
+		m_pImpl->pSolidWorldsSRV,
+		m_pImpl->pSolidNodesSRV
 	};
-	pCtx->CSSetShaderResources(0, 8, srvs);
+	pCtx->CSSetShaderResources(0, 10, srvs);
 	pCtx->CSSetUnorderedAccessViews(0, 1, &m_pImpl->pOutUAV, NULL);
 	pCtx->CSSetConstantBuffers(0, 1, &m_pImpl->pCBPoly);
 
@@ -2994,7 +3094,8 @@ bool CGPULightBaker::ComputeLightmapBatch(
 		pCB->g_CellCount = cellCount;
 		pCB->g_NumPolyJobs = (uint32_t)jobs.size();
 		pCB->g_SuperSample = bSuperSample ? 1u : 0u;
-		pCB->g_Pad1 = pCB->g_Pad2 = 0;
+		pCB->g_NumSolidWorlds = m_pImpl->hasSolidBSP ? m_pImpl->numSolidWorlds : 0u;
+		pCB->g_Pad2 = 0;
 		pCtx->Unmap(m_pImpl->pCBPoly, 0);
 
 		const uint32_t groups = (cellCount + 63) / 64;
@@ -3031,8 +3132,8 @@ bool CGPULightBaker::ComputeLightmapBatch(
 	pCtx->Unmap(m_pImpl->pOutStageBuf, 0);
 
 	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };
-	ID3D11ShaderResourceView *nullSRVs[8] = {};
+	ID3D11ShaderResourceView *nullSRVs[10] = {};
 	pCtx->CSSetUnorderedAccessViews(0, 1, nullUAV, NULL);
-	pCtx->CSSetShaderResources(0, 8, nullSRVs);
+	pCtx->CSSetShaderResources(0, 10, nullSRVs);
 	return true;
 }

@@ -16,6 +16,7 @@
 
 #include "processing.h"
 #include "threads.h"
+#include <algorithm>
 
 //////////////////////////////////////////////////////////////////////////////
 // CPCRenderTree implementation
@@ -26,7 +27,9 @@ CPCRenderTree::CPCRenderTree() :
 }
 
 CPCRenderTree::CPCRenderTree(const CPCRenderTree &cOther) :
-	m_cLMData(cOther.m_cLMData)
+	m_cLMData(cOther.m_cLMData),
+	m_aLightGroupList(cOther.m_aLightGroupList),
+	m_aLightGroupPolyKeys(cOther.m_aLightGroupPolyKeys)
 {
 	if (cOther.m_pRoot)
 		m_pRoot = cOther.m_pRoot->Clone(this);
@@ -42,6 +45,8 @@ CPCRenderTree &CPCRenderTree::operator=(const CPCRenderTree &cOther)
 	else
 		m_pRoot = 0;
 	m_cLMData = cOther.m_cLMData;
+	m_aLightGroupList = cOther.m_aLightGroupList;
+	m_aLightGroupPolyKeys = cOther.m_aLightGroupPolyKeys;
 	return *this;
 }
 
@@ -112,6 +117,24 @@ bool CPCRenderTree::ReadWorld(const CPreMainWorld *pMainWorld, const CPreWorld *
 	// Copy the light group list
 	m_aLightGroupList.clear();
 	m_aLightGroupList.insert(m_aLightGroupList.end(), pMainWorld->m_aLightGroups.begin(), pMainWorld->m_aLightGroups.end());
+
+	m_aLightGroupPolyKeys.clear();
+	for (size_t iGroup = 0; iGroup < m_aLightGroupList.size(); ++iGroup)
+	{
+		const CPreLightGroup *pGroup = m_aLightGroupList[iGroup];
+		if (!pGroup)
+			continue;
+		const CPreLightGroup::TPolyDataList &aPolies = pGroup->GetPolyData();
+		for (size_t iPD = 0; iPD < aPolies.size(); ++iPD)
+		{
+			if (!aPolies[iPD].m_pLightmap)
+				continue;
+			const uint64 key = (((uint64)aPolies[iPD].m_hPoly.m_iWorld) << 32) | (uint64)aPolies[iPD].m_hPoly.m_iPoly;
+			m_aLightGroupPolyKeys.push_back(key);
+		}
+	}
+	std::sort(m_aLightGroupPolyKeys.begin(), m_aLightGroupPolyKeys.end());
+	m_aLightGroupPolyKeys.erase(std::unique(m_aLightGroupPolyKeys.begin(), m_aLightGroupPolyKeys.end()), m_aLightGroupPolyKeys.end());
 
 	return true;
 }
@@ -307,4 +330,12 @@ const CPreLightMap *CPCRenderTree::GetPolyLMData(const CPreLightAnim *pLMAnim, c
 		return 0;
 	// Return the lightmap
 	return iPolyLM->second;
+}
+
+bool CPCRenderTree::IsPolyInLightGroup(const CPrePoly *pPoly) const
+{
+	if (!pPoly || m_aLightGroupPolyKeys.empty())
+		return false;
+	const uint64 key = (((uint64)pPoly->m_WorldIndex) << 32) | (uint64)pPoly->m_Index;
+	return std::binary_search(m_aLightGroupPolyKeys.begin(), m_aLightGroupPolyKeys.end(), key);
 }

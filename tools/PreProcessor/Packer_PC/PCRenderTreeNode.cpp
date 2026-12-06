@@ -2215,7 +2215,8 @@ void CPCRenderTreeNode::Optimize(SOptimizeStats *pOptStats)
 	// Sort the sections
 	std::sort(m_aSections.begin(), m_aSections.end());
 
-	// Pack the lightmaps
+	// Pack the lightmaps (accumulate node-level dedup byte credit to reduce quantization on pages)
+	int64 nNodeByteCredit = 0;
 	uint32 nCurSection = 0;
 	while (nCurSection < m_aSections.size())
 	{
@@ -2240,6 +2241,7 @@ void CPCRenderTreeNode::Optimize(SOptimizeStats *pOptStats)
 
 		uint32 nNumPages, nArea, nPageArea;
 		cPacker.Pack(m_aTris, &nNumPages, &nArea, &nPageArea);
+		nNodeByteCredit += (int64)cPacker.GetDedupSavedBytes();
 
 		if (pOptStats)
 		{
@@ -2296,7 +2298,7 @@ void CPCRenderTreeNode::Optimize(SOptimizeStats *pOptStats)
 		}
 
 		for (uint32 nCompressLoop = 0; nCompressLoop <= nNewPageCount; ++nCompressLoop, ++nCurSection)
-			cPacker.CompressLightmap(nCompressLoop, m_aSections[nCurSection]);
+			cPacker.CompressLightmap(nCompressLoop, m_aSections[nCurSection], &nNodeByteCredit);
 	}
 
 	// Re-order the triangles by section in O(N) using CSR bucketing

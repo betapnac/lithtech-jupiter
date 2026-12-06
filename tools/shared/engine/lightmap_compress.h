@@ -35,16 +35,18 @@
 	// Shared anchor-bounded RLE run tracker for 24-bit RGB streams (Lightmaps & LightGrid).
 	struct SBoundedRGBRun
 	{
-		uint32 minR, maxR;
-		uint32 minG, maxG;
-		uint32 minB, maxB;
+		uint32 minR, maxR, sumR;
+		uint32 minG, maxG, sumG;
+		uint32 minB, maxB, sumB;
+		uint32 count;
 		bool   bFirstBlack;
 
 		inline void Init(const uint8 *pRGB)
 		{
-			minR = maxR = pRGB[0];
-			minG = maxG = pRGB[1];
-			minB = maxB = pRGB[2];
+			minR = maxR = sumR = pRGB[0];
+			minG = maxG = sumG = pRGB[1];
+			minB = maxB = sumB = pRGB[2];
+			count = 1u;
 			bFirstBlack = (minR == 0u && minG == 0u && minB == 0u);
 		}
 
@@ -52,7 +54,15 @@
 		{
 			if (maxChannelDelta == 0u)
 			{
-				return (pRGB[0] == minR) && (pRGB[1] == minG) && (pRGB[2] == minB);
+				if ((pRGB[0] == minR) && (pRGB[1] == minG) && (pRGB[2] == minB))
+				{
+					sumR += pRGB[0];
+					sumG += pRGB[1];
+					sumB += pRGB[2];
+					++count;
+					return true;
+				}
+				return false;
 			}
 
 			const uint32 r = pRGB[0];
@@ -80,9 +90,10 @@
 				return false;
 			}
 
-			minR = nextMinR; maxR = nextMaxR;
-			minG = nextMinG; maxG = nextMaxG;
-			minB = nextMinB; maxB = nextMaxB;
+			minR = nextMinR; maxR = nextMaxR; sumR += r;
+			minG = nextMinG; maxG = nextMaxG; sumG += g;
+			minB = nextMinB; maxB = nextMaxB; sumB += b;
+			++count;
 			return true;
 		}
 
@@ -91,6 +102,22 @@
 			outRGB[0] = (uint8)((minR + maxR + 1u) >> 1);
 			outRGB[1] = (uint8)((minG + maxG + 1u) >> 1);
 			outRGB[2] = (uint8)((minB + maxB + 1u) >> 1);
+		}
+
+		inline void GetBoundedMean(uint8 outRGB[3], uint32 maxChannelDelta) const
+		{
+			auto ClampMean = [this, maxChannelDelta](uint32 sum, uint32 chMin, uint32 chMax) -> uint8
+			{
+				const uint32 tol = (chMin < 24u) ? 1u : maxChannelDelta;
+				const uint32 lo = (chMax > tol) ? (chMax - tol) : 0u;
+				const uint32 hi = chMin + tol;
+				const uint32 mean = (count > 0u) ? ((sum + (count >> 1u)) / count) : chMin;
+				const uint32 val = (mean < lo) ? lo : ((mean > hi) ? hi : mean);
+				return (uint8)((val > 255u) ? 255u : val);
+			};
+			outRGB[0] = ClampMean(sumR, minR, maxR);
+			outRGB[1] = ClampMean(sumG, minG, maxG);
+			outRGB[2] = ClampMean(sumB, minB, maxB);
 		}
 	};
 

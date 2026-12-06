@@ -466,15 +466,19 @@ void CWinpackerDlg::OnGroupChanged(NMHDR* pNmhdr, LRESULT* pResult)
 
 void CWinpackerDlg::OnOK() 
 {
-	//we want to save these settings to the registry (keep OutFile dynamic unless targeting a custom folder)
-	CString sSettings = BuildSettingsString(true);
+	// Do not clobber the user's saved GUI preferences when invoked non-interactively via -SkipPropDlg.
+	if (!m_bSkipDlg)
+	{
+		//we want to save these settings to the registry (keep OutFile dynamic unless targeting a custom folder)
+		CString sSettings = BuildSettingsString(true);
 
-	//build up the key name
-	CString sRegKeyName = PACKER_REGISTRY_DIRECTORY;
-	sRegKeyName += m_sPackerName;
+		//build up the key name
+		CString sRegKeyName = PACKER_REGISTRY_DIRECTORY;
+		sRegKeyName += m_sPackerName;
 
-	//save it to the registry
-	SetRegistryKey(HKEY_CURRENT_USER, sRegKeyName, sSettings);
+		//save it to the registry
+		SetRegistryKey(HKEY_CURRENT_USER, sRegKeyName, sSettings);
+	}
 
 	//turn off the tooltips in the property wnd...this avoids an assert
 	m_PropertyWnd.EmptyPropertyList();
