@@ -100,7 +100,7 @@ bool CPreProcPackerImpl::RequestUserOptions(IPackerUI* pUI)
 	pUI->CreateReference("Separator", PROPTAB_ADVANCED);
 
 	//output file (primarily for scripting)
-	pUI->CreateProperty(CPackerStringProperty("OutFile", "", false, false, "DAT Files(*.dat)|*.dat|All Files(*.*)|*.*||", "Specifies where the output file will be created"), PROPTAB_ADVANCED);
+	pUI->CreateProperty(CPackerStringProperty("OutFile", "", false, false, "DAT Files(*.dat)|*.dat|All Files(*.*)|*.*||", "Specifies the output .dat path (auto-named from the input .lta filename when left empty or set to a folder)"), PROPTAB_ADVANCED);
 
 	//number of threads that we can use
 	pUI->CreateProperty(CPackerRealProperty("NumThreads", 0, true, 0, 40, "Number of worker threads to use (0 = Auto-detect CPU cores)"), PROPTAB_ADVANCED);
@@ -190,9 +190,23 @@ bool CPreProcPackerImpl::Process(const char* pszFilename, CPackerPropList* pProp
 	// These should be set by the caller.
 	LTStrCpy(Globs.m_InputFile, pszFilename, MAX_PATH);
 
-	if(strlen(pPropList->GetString("OutFile")) > 0)
+	const char* pszOutFile = pPropList->GetString("OutFile");
+	if(pszOutFile && strlen(pszOutFile) > 0)
 	{
-		strncpy(Globs.m_OutputFile, pPropList->GetString("OutFile"), MAX_PATH);
+		const size_t nOutLen = strlen(pszOutFile);
+		if(pszOutFile[nOutLen - 1] == '\\' || pszOutFile[nOutLen - 1] == '/')
+		{
+			// Directory-only OutFile: keep the directory and derive the .dat filename from Globs.m_OutputFile.
+			const char* pSlash1 = strrchr(Globs.m_OutputFile, '\\');
+			const char* pSlash2 = strrchr(Globs.m_OutputFile, '/');
+			const char* pLastSlash = (pSlash1 && pSlash2) ? ((pSlash1 > pSlash2) ? pSlash1 : pSlash2) : (pSlash1 ? pSlash1 : pSlash2);
+			const char* pszDatName = pLastSlash ? (pLastSlash + 1) : Globs.m_OutputFile;
+			LTSNPrintF(Globs.m_OutputFile, sizeof(Globs.m_OutputFile), "%s%s", pszOutFile, pszDatName);
+		}
+		else
+		{
+			LTStrCpy(Globs.m_OutputFile, pszOutFile, sizeof(Globs.m_OutputFile));
+		}
 	}
 
 	LTStrCpy(Globs.m_ProjectDir, pPropList->GetString("ProjectPath"), MAX_PATH);

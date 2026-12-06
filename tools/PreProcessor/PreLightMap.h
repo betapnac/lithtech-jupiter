@@ -18,6 +18,7 @@
 	// Includes....
 	#include "bdefs.h"
 	#include "preprocessorbase.h"
+	#include <vector>
 	
 
 	// Defines....
@@ -40,6 +41,12 @@
 
 		// Initialize our data with the specified buffer.
 		bool			Compress(uint32 width, uint32 height, LM_DATA *pData);
+		// Initialize with near-lossless bounded RLE delta tolerance (0 = strict lossless).
+		bool			CompressTolerant(uint32 width, uint32 height, LM_DATA *pData, uint32 maxChannelDelta);
+
+		// Downsamples an RGB888 lightmap to the smallest resolution whose bilinear upsample stays within near-lossless error bounds.
+		static bool		ComputeAdaptiveDownsample(const LM_DATA *pSrcRGB, uint32 srcW, uint32 srcH,
+							uint32 &outW, uint32 &outH, std::vector<LM_DATA> &outRGB);
 		
 		// The destination buffer MUST be at least LIGHTMAP_MAX_TOTAL_PIXELS in size.
 		bool			Decompress(LM_DATA *pData) const;

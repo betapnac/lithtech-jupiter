@@ -679,7 +679,36 @@ BOOL CPropertyWnd::OnCommand(WPARAM wParam, LPARAM lParam)
 				//the flags for the dialog
 				DWORD nFlags = (pString->IsFileLoad()) ? OFN_FILEMUSTEXIST : OFN_HIDEREADONLY;
 
-				CFileDialog Dlg(pString->IsFileLoad() ? TRUE : FALSE, NULL, NULL, nFlags, pString->GetFileFilter());
+				CString sCurVal = pString->GetValue();
+				CString sDefExt;
+				if(!pString->IsFileLoad() && pString->GetFileFilter())
+				{
+					const char* pStarDot = strstr(pString->GetFileFilter(), "*.");
+					if(pStarDot && pStarDot[2] && pStarDot[2] != '*')
+					{
+						const char* pEnd = strchr(pStarDot + 2, '|');
+						if(pEnd && pEnd > (pStarDot + 2))
+						{
+							sDefExt = CString(pStarDot + 2, (int)(pEnd - (pStarDot + 2)));
+						}
+					}
+				}
+
+				const bool bHasDirOnly = !sCurVal.IsEmpty() &&
+					(sCurVal[sCurVal.GetLength() - 1] == '\\' || sCurVal[sCurVal.GetLength() - 1] == '/');
+				const char* pszInitFile = (!bHasDirOnly && !sCurVal.IsEmpty() && sCurVal.GetLength() < MAX_PATH)
+					? (LPCTSTR)sCurVal
+					: NULL;
+
+				CFileDialog Dlg(pString->IsFileLoad() ? TRUE : FALSE,
+					sDefExt.IsEmpty() ? NULL : (LPCTSTR)sDefExt,
+					pszInitFile,
+					nFlags,
+					pString->GetFileFilter());
+				if(bHasDirOnly)
+				{
+					Dlg.m_ofn.lpstrInitialDir = (LPCTSTR)sCurVal;
+				}
 				if(Dlg.DoModal() == IDOK)
 				{
 					//see if we need to strip the filename off of the path

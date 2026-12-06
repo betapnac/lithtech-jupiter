@@ -91,8 +91,12 @@ BOOL CWinpackerApp::GetFileToPack(const CParamList& ParamList, CString& sFilenam
 	int32 nFilePos = ParamList.FindParam("-file");
 	if((nFilePos == -1) || (nFilePos >= (int32)ParamList.GetNumParams() - 1))
 	{
-		//let the user browse for the file
-		if(!BrowseForFile(IDS_BROWSE_PACK_FILTER, sFilename, "Select File to Pack"))
+		// Also accept a positional file argument (e.g. drag-and-drop onto winpacker.exe).
+		if((ParamList.GetNumParams() >= 1) && (ParamList.GetParameter(0)[0] != '-'))
+		{
+			sFilename = ParamList.GetParameter(0);
+		}
+		else if(!BrowseForFile(IDS_BROWSE_PACK_FILTER, sFilename, "Select File to Pack"))
 			return FALSE;
 	}
 	else

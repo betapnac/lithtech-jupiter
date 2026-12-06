@@ -28,7 +28,7 @@ char* CloneString(const char* pszStr, bool bStripQuotes)
 	
 	if(pRV)
 	{
-		strcpy(pRV, pszStr);
+		strcpy(pRV, pCurr);
 
 		//see if it ends with a quote
 		if(bStripQuotes && (nStrLen > 0) && (pRV[nStrLen - 1] == '\"'))

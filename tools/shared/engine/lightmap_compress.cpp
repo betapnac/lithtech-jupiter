@@ -58,9 +58,10 @@ static void OutputSpan(bool bRun, uint32 nSpanLen, const uint8* pInData, uint8* 
 // outLen is filled in with how much data is actually needed in pOut.
 // outLen is guaranteed to be less than LIGHTMAP_MAX_DATASIZE (and usually less than
 // or equal to width * height * 3).
-LTBOOL CompressLMData(const uint8 *pData, 
-	uint32 width, uint32 height, 
-	uint8 *pOutBuffer, uint32 &outLen)
+static LTBOOL CompressLMDataInternal(const uint8 *pData,
+	uint32 width, uint32 height,
+	uint8 *pOutBuffer, uint32 &outLen,
+	uint32 maxChannelDelta)
 {
 
 	//first off, make sure that we have valid buffers
@@ -91,9 +92,12 @@ LTBOOL CompressLMData(const uint8 *pData,
 	uint8* pOutPos = pOutBuffer;
 
 	//run through the input buffer
-	for(uint32 nCurrPel = 0; nCurrPel < nBufferLen; nCurrPel += 3)
+	uint32 nCurrPel = 0;
+	for(; nCurrPel < nBufferLen; nCurrPel += 3)
 	{
 		uint32 nRunLen = 1;
+		SBoundedRGBRun runTracker;
+		runTracker.Init(&pData[nCurrPel]);
 
 		//check and see if we are starting a run
 		for(uint32 nRunPel = nCurrPel + 3; nRunPel < nBufferLen; nRunPel += 3, nRunLen++)
@@ -104,15 +108,8 @@ LTBOOL CompressLMData(const uint8 *pData,
 				break;
 			}
 
-			//check to see if the color is the same (note, this could use some
-			//sort of luminance delta in order to acheive better compression,
-			//but for now, lossless should be done and then it can be
-			//experimented with)
-			if( (pData[nCurrPel + 0] != pData[nRunPel + 0]) ||
-				(pData[nCurrPel + 1] != pData[nRunPel + 1]) ||
-				(pData[nCurrPel + 2] != pData[nRunPel + 2]) )
+			if(!runTracker.TryExtend(&pData[nRunPel], maxChannelDelta))
 			{
-				//different color, bust out
 				break;
 			}
 		}
@@ -128,7 +125,16 @@ LTBOOL CompressLMData(const uint8 *pData,
 			}
 
 			//output the run span
-			OutputSpan(true, nRunLen, &pData[nCurrPel], pOutPos);
+			if(maxChannelDelta == 0u)
+			{
+				OutputSpan(true, nRunLen, &pData[nCurrPel], pOutPos);
+			}
+			else
+			{
+				uint8 runColor[3];
+				runTracker.GetMidpoint(runColor);
+				OutputSpan(true, nRunLen, runColor, pOutPos);
+			}
 			
 			//start the new span
 			nSpanLen = 0;
@@ -167,6 +173,21 @@ LTBOOL CompressLMData(const uint8 *pData,
 			(outLen <= (width * height * 3 + (width * height + 127) / 128)) );
 
 	return LTTRUE;
+}
+
+LTBOOL CompressLMData(const uint8 *pData, 
+	uint32 width, uint32 height, 
+	uint8 *pOutBuffer, uint32 &outLen)
+{
+	return CompressLMDataInternal(pData, width, height, pOutBuffer, outLen, 0u);
+}
+
+LTBOOL CompressLMDataTolerant(const uint8 *pData,
+	uint32 width, uint32 height,
+	uint8 *pOutBuffer, uint32 &outLen,
+	uint32 maxChannelDelta)
+{
+	return CompressLMDataInternal(pData, width, height, pOutBuffer, outLen, maxChannelDelta);
 }
 
 // Decompresses the data in pCompressed, storing it in pOut.

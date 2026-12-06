@@ -185,6 +185,8 @@
 			
 			// Width and height of lightmap data for this polygon.
 			uint16				m_LMWidth, m_LMHeight;
+			// Original unscaled lightmap grid dimensions before adaptive downsampling.
+			uint16				m_OrigLMWidth, m_OrigLMHeight;
 
 			CPreSurface			*m_pSurface;
 			

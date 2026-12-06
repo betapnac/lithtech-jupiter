@@ -387,8 +387,8 @@ private:
 	// The triangle list
 	TTriList m_aTris;
 
-	// Number of tris to aim for in a node
-	enum { k_MaxTrisPerNode = 4096 };
+	// Number of tris to aim for in a node (safely under k_MaxRenderBlockTris so vertex indices stay < 65536).
+	enum { k_MaxTrisPerNode = 6144 };
 	// Hard per-RenderBlock cap so worst-case unshared vertex count (<= 3 * cap) never reaches 65536 (uint16 index limit).
 	enum { k_MaxRenderBlockTris = 8192 };
 

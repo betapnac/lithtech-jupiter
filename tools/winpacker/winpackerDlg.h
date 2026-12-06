@@ -29,7 +29,7 @@ public:
 
 	//this function will build up a string that can be saved out to persist the settings
 	//for this packer
-	CString				BuildSettingsString();
+	CString				BuildSettingsString(bool bStripDefaultOutFile = false);
 
 	//the command line parameters the user has specified
 	CString				m_sCommandLine;
@@ -96,6 +96,9 @@ protected:
 
 	//gets the name of the registry string that holds the preset list
 	CString				GetPresetListKeyName() const;
+
+	// Automatically names OutFile from m_sFileToPack unless overridden via CLI -OutFile.
+	void				ApplyAutoOutFilename();
 
 	//gets the selected group (NULL if none selected)
 	CPropertyGroup*		GetSelectedGroup();

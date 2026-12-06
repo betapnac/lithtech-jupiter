@@ -94,8 +94,8 @@ struct CPCLMPage
 
 	// Maximum size of the page
 	enum { k_MaxSize = 258 };
-	// Minimum size of the page
-	enum { k_MinSize = 18 };
+	// Minimum size of the page (4x4 usable + 2px border)
+	enum { k_MinSize = 6 };
 
 	// Size of this page
 	uint32 m_nWidth, m_nHeight;
@@ -679,8 +679,8 @@ void CPCLMPacker::CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cS
 		pTempFinger += nDataStride;
 	}
 
-	// Compress the lightmap data
-	cSection.m_cLightmap.Compress(pPage->m_nWidth - 2, pPage->m_nHeight - 2, pFinalData);
+	// Compress the lightmap data with near-lossless bounded tolerance (<=2/255, <=1 in darks)
+	cSection.m_cLightmap.CompressTolerant(pPage->m_nWidth - 2, pPage->m_nHeight - 2, pFinalData, 2u);
 
 	// Get rid of the temporary buffers
 	delete[] pFinalData;

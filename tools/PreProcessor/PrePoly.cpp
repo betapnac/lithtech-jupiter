@@ -30,6 +30,8 @@ CPrePoly::CPrePoly()
 	m_PPFlags				= 0;
 	m_LMWidth				= 0;
 	m_LMHeight				= 0;
+	m_OrigLMWidth			= 0;
+	m_OrigLMHeight			= 0;
 	m_pReplacement			= NULL;
 	m_pOriginalBrushPoly	= NULL;
 

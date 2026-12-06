@@ -1540,6 +1540,14 @@ void CPCRenderTreeNode::AddPoly(const CPrePoly *pPoly, bool bOverrideLightmap)
 		? m_pTree->GetPolyLMData(m_pCurLMAnim, pPoly)
 		: 0;
 	const bool bHasValidLM = (pLM && pLM->m_Width > 0 && pLM->m_Height > 0);
+	const uint32 nOrigLMWidth = (pPoly->m_OrigLMWidth > 0) ? pPoly->m_OrigLMWidth : (bHasValidLM ? pLM->m_Width : 0);
+	const uint32 nOrigLMHeight = (pPoly->m_OrigLMHeight > 0) ? pPoly->m_OrigLMHeight : (bHasValidLM ? pLM->m_Height : 0);
+	const bool bScaleU = bHasValidLM && (pLM->m_Width > 1) && (nOrigLMWidth > 1) && (pLM->m_Width != nOrigLMWidth);
+	const bool bScaleV = bHasValidLM && (pLM->m_Height > 1) && (nOrigLMHeight > 1) && (pLM->m_Height != nOrigLMHeight);
+	const float fOrigMaxLMU = (nOrigLMWidth > 1) ? ((float)nOrigLMWidth - 0.5f) : 0.5f;
+	const float fOrigMaxLMV = (nOrigLMHeight > 1) ? ((float)nOrigLMHeight - 0.5f) : 0.5f;
+	const float fUScale = bScaleU ? ((float)(pLM->m_Width - 1) / (float)(nOrigLMWidth - 1)) : 1.0f;
+	const float fVScale = bScaleV ? ((float)(pLM->m_Height - 1) / (float)(nOrigLMHeight - 1)) : 1.0f;
 	const float fMaxLMU = bHasValidLM ? ((pLM->m_Width == 1) ? 0.5f : ((float)pLM->m_Width - 0.5f)) : 0.0f;
 	const float fMaxLMV = bHasValidLM ? ((pLM->m_Height == 1) ? 0.5f : ((float)pLM->m_Height - 0.5f)) : 0.0f;
 
@@ -1547,8 +1555,28 @@ void CPCRenderTreeNode::AddPoly(const CPrePoly *pPoly, bool bOverrideLightmap)
 	{
 		if (!bHasValidLM)
 			return;
-		vert.m_fU2 = (pLM->m_Width == 1) ? 0.5f : LTCLAMP(vert.m_fU2, 0.5f, fMaxLMU);
-		vert.m_fV2 = (pLM->m_Height == 1) ? 0.5f : LTCLAMP(vert.m_fV2, 0.5f, fMaxLMV);
+		if (pLM->m_Width == 1)
+		{
+			vert.m_fU2 = 0.5f;
+		}
+		else
+		{
+			float fU = LTCLAMP(vert.m_fU2, 0.5f, fOrigMaxLMU);
+			if (bScaleU)
+				fU = 0.5f + (fU - 0.5f) * fUScale;
+			vert.m_fU2 = LTCLAMP(fU, 0.5f, fMaxLMU);
+		}
+		if (pLM->m_Height == 1)
+		{
+			vert.m_fV2 = 0.5f;
+		}
+		else
+		{
+			float fV = LTCLAMP(vert.m_fV2, 0.5f, fOrigMaxLMV);
+			if (bScaleV)
+				fV = 0.5f + (fV - 0.5f) * fVScale;
+			vert.m_fV2 = LTCLAMP(fV, 0.5f, fMaxLMV);
+		}
 	};
 
 	CPCRenderVert3T v0(pPoly, 0);
@@ -2164,9 +2192,10 @@ CPCRenderVert2T GetShaderVert(const CPCRenderVert3T &cVert, EPCShaderType eShade
 {
 	switch (eShader)
 	{
-		// Use the second set of TC's for lightmaps
+		// Use the second set of TC's for lightmaps; runtime CRenderShader_Lightmap only consumes Pos/U0/V0
+		// (preserve Normal for DebugTri picking while canonicalizing Color/Tangent/Binormal to maximize vertex sharing).
 		case ePCShader_Lightmap :
-			return CPCRenderVert2T(cVert.m_vPos, cVert.m_fU2, cVert.m_fV2, 0.0f, 0.0f, cVert.m_nColor, cVert.m_vNormal, cVert.m_vTangent, cVert.m_vBinormal);
+			return CPCRenderVert2T(cVert.m_vPos, cVert.m_fU2, cVert.m_fV2, 0.0f, 0.0f, 0xFFFFFFFFu, cVert.m_vNormal, LTVector(1.0f, 0.0f, 0.0f), LTVector(0.0f, 1.0f, 0.0f));
 		case ePCShader_Lightmap_DualTexture:
 		case ePCShader_DualTexture:
 			return CPCRenderVert2T(cVert.m_vPos, cVert.m_fU0, cVert.m_fV0, cVert.m_fU1, cVert.m_fV1, cVert.m_nColor, cVert.m_vNormal, cVert.m_vTangent, cVert.m_vBinormal);

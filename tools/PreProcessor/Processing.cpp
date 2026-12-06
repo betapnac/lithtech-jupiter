@@ -182,28 +182,34 @@ void InitProcessOptions(CProcessorGlobs *pGlobs, const char* pszInputFile)
 	LTStrCpy(pGlobs->m_InputFile, pszInputFile, sizeof(pGlobs->m_InputFile));
 
 	//set up the output name to match the input name, but change the extension to
-	//dat
+	//dat (ignore dots in parent directory names)
 	uint32 nCurrInChar		= 0;
-	uint32 nExtensionPos	= 0;
+	int32  nLastSlashPos	= -1;
+	int32  nExtensionPos	= -1;
 
-	//copy the string, and identify where the extension starts
-	while(pGlobs->m_InputFile[nCurrInChar] != '\0')
+	while(pGlobs->m_InputFile[nCurrInChar] != '\0' && nCurrInChar + 1 < sizeof(pGlobs->m_OutputFile))
 	{
-		pGlobs->m_OutputFile[nCurrInChar] = pGlobs->m_InputFile[nCurrInChar];
+		const char ch = pGlobs->m_InputFile[nCurrInChar];
+		pGlobs->m_OutputFile[nCurrInChar] = ch;
 
-		//see if we hit the extension
-		if(pGlobs->m_InputFile[nCurrInChar] == '.')
+		if(ch == '\\' || ch == '/')
 		{
-			nExtensionPos = nCurrInChar;
+			nLastSlashPos = (int32)nCurrInChar;
+			nExtensionPos = -1;
+		}
+		else if(ch == '.')
+		{
+			nExtensionPos = (int32)nCurrInChar;
 		}
 		nCurrInChar++;
 	}
-	
-	//now switch the extension
+	pGlobs->m_OutputFile[nCurrInChar] = '\0';
+
 	if(nCurrInChar > 0)
 	{
-		strcpy(&(pGlobs->m_OutputFile[nExtensionPos]), ".dat");
-	}	
+		const uint32 nDotOffset = (nExtensionPos > nLastSlashPos) ? (uint32)nExtensionPos : nCurrInChar;
+		LTStrCpy(&(pGlobs->m_OutputFile[nDotOffset]), ".dat", sizeof(pGlobs->m_OutputFile) - nDotOffset);
+	}
 }
 
 static void OpenLogFile(const char* pszPostFix, FILE*& OutFp, bool bDateTimeStamp)

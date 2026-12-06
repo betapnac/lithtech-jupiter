@@ -245,6 +245,8 @@ protected:
 	bool				BuildLightGroups(const LightTable &Dims);
 	// Collapses uniform static lightmaps to 1x1 after lightgroup extraction.
 	void				CollapseUniformLightMaps();
+	// Adaptively downsamples remaining smooth static lightmaps while preserving sharp edges.
+	void				AdaptiveDownsampleLightMaps();
 	bool				CalculateLightFrame();
 	bool				CalculateLightGroupData(const LightTable &Dims, CLightBSPStack* pStack);
 	bool				CalculateLightGroupLightGrid(const LightTable &Dims, const LTVector &vNormalizedColor);

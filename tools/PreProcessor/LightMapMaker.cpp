@@ -1604,6 +1604,7 @@ bool CLightMapMaker::ProcessLight(const LightTable &Dims, PVector** pTable, cons
 	}
 
 	CollapseUniformLightMaps();
+	AdaptiveDownsampleLightMaps();
 
 	Term();
 	return true;
@@ -1713,6 +1714,143 @@ namespace
 		aOutAvg[2] = (LM_DATA)((sumB + nSeenPixels / 2) / nSeenPixels);
 		return true;
 	}
+
+	void CollectLightGroupPolyKeys(const CPreMainWorld *pWorld, std::vector<SPolyRefKey> &aOutLGPolies)
+	{
+		aOutLGPolies.clear();
+		if (!pWorld)
+			return;
+
+		for (uint32 iGroup = 0; iGroup < pWorld->m_aLightGroups.size(); ++iGroup)
+		{
+			const CPreLightGroup *pGroup = pWorld->m_aLightGroups[iGroup];
+			if (!pGroup)
+				continue;
+
+			const CPreLightGroup::TPolyDataList &aGroupPolies = pGroup->GetPolyData();
+			for (uint32 iPolyData = 0; iPolyData < aGroupPolies.size(); ++iPolyData)
+			{
+				if (!aGroupPolies[iPolyData].m_pLightmap)
+					continue;
+
+				SPolyRefKey key;
+				key.m_iWorld = aGroupPolies[iPolyData].m_hPoly.m_iWorld;
+				key.m_iPoly = aGroupPolies[iPolyData].m_hPoly.m_iPoly;
+				aOutLGPolies.push_back(key);
+			}
+		}
+		std::sort(aOutLGPolies.begin(), aOutLGPolies.end());
+	}
+
+	struct SAdaptiveLMJobState
+	{
+		CPreMainWorld *m_pWorld;
+		CPreLightAnim *m_pBaseAnim;
+		CPreLightFrame *m_pBaseFrame;
+		const std::vector<SPolyRefKey> *m_pLGPolies;
+		uint32 m_nNumPolies;
+		uint32 m_nNextPoly;
+		void *m_pCS;
+		uint32 m_nOptimizedPolies;
+		uint64 m_nOrigTexels;
+		uint64 m_nFinalTexels;
+	};
+
+	void AdaptiveDownsampleWorker(void *pUser)
+	{
+		SAdaptiveLMJobState *pState = (SAdaptiveLMJobState *)pUser;
+		std::vector<LM_DATA> origRGB(LIGHTMAP_MAX_TOTAL_PIXELS * 3u);
+		std::vector<LM_DATA> downRGB;
+		const uint32 k_nBatchSize = 64u;
+
+		while (true)
+		{
+			uint32 nBegin = 0, nEnd = 0;
+			thd_EnterCriticalSection(pState->m_pCS);
+			if (pState->m_nNextPoly < pState->m_nNumPolies)
+			{
+				nBegin = pState->m_nNextPoly;
+				nEnd = nBegin + k_nBatchSize;
+				if (nEnd > pState->m_nNumPolies)
+					nEnd = pState->m_nNumPolies;
+				pState->m_nNextPoly = nEnd;
+			}
+			thd_LeaveCriticalSection(pState->m_pCS);
+
+			if (nBegin >= nEnd)
+				break;
+
+			uint32 nLocalOpt = 0;
+			uint64 nLocalOrigTexels = 0;
+			uint64 nLocalFinalTexels = 0;
+
+			for (uint32 iPoly = nBegin; iPoly < nEnd; ++iPoly)
+			{
+				CPreLightMap *pLM = pState->m_pBaseFrame->m_PolyMaps[iPoly];
+				if (!pLM)
+					continue;
+
+				const uint32 origW = pLM->m_Width;
+				const uint32 origH = pLM->m_Height;
+				const uint64 nPolyTexels = (uint64)origW * (uint64)origH;
+				nLocalOrigTexels += nPolyTexels;
+
+				if (nPolyTexels <= 1ull)
+				{
+					nLocalFinalTexels += nPolyTexels;
+					continue;
+				}
+
+				const CPrePolyRef &cRef = pState->m_pBaseAnim->m_Polies[iPoly];
+				SPolyRefKey key;
+				key.m_iWorld = cRef.m_iWorld;
+				key.m_iPoly = cRef.m_iPoly;
+				if (!pState->m_pLGPolies->empty() &&
+					std::binary_search(pState->m_pLGPolies->begin(), pState->m_pLGPolies->end(), key))
+				{
+					nLocalFinalTexels += nPolyTexels;
+					continue;
+				}
+
+				if (!pLM->Decompress(&origRGB[0]))
+				{
+					nLocalFinalTexels += nPolyTexels;
+					continue;
+				}
+
+				uint32 newW = origW, newH = origH;
+				if (!CPreLightMap::ComputeAdaptiveDownsample(&origRGB[0], origW, origH, newW, newH, downRGB))
+				{
+					nLocalFinalTexels += nPolyTexels;
+					continue;
+				}
+
+				if (pLM->Compress(newW, newH, &downRGB[0]))
+				{
+					CPrePoly *pPoly = pState->m_pWorld->GetLMPoly(&cRef);
+					if (pPoly)
+					{
+						pPoly->m_OrigLMWidth = (uint16)origW;
+						pPoly->m_OrigLMHeight = (uint16)origH;
+						pPoly->m_LMWidth = (uint16)newW;
+						pPoly->m_LMHeight = (uint16)newH;
+					}
+					++nLocalOpt;
+					nLocalFinalTexels += (uint64)newW * (uint64)newH;
+				}
+				else
+				{
+					nLocalFinalTexels += nPolyTexels;
+				}
+			}
+
+			thd_EnterCriticalSection(pState->m_pCS);
+			pState->m_nOptimizedPolies += nLocalOpt;
+			pState->m_nOrigTexels += nLocalOrigTexels;
+			pState->m_nFinalTexels += nLocalFinalTexels;
+			thd_LeaveCriticalSection(pState->m_pCS);
+		}
+	}
 }
 
 void CLightMapMaker::CollapseUniformLightMaps()
@@ -1733,25 +1871,7 @@ void CLightMapMaker::CollapseUniformLightMaps()
 
 	// Polies animated by a LightGroup lightmap must retain original base dimensions (LGSubLightmap requirement).
 	std::vector<SPolyRefKey> aLGPolies;
-	for (uint32 iGroup = 0; iGroup < m_pWorld->m_aLightGroups.size(); ++iGroup)
-	{
-		const CPreLightGroup *pGroup = m_pWorld->m_aLightGroups[iGroup];
-		if (!pGroup)
-			continue;
-
-		const CPreLightGroup::TPolyDataList &aGroupPolies = pGroup->GetPolyData();
-		for (uint32 iPolyData = 0; iPolyData < aGroupPolies.size(); ++iPolyData)
-		{
-			if (!aGroupPolies[iPolyData].m_pLightmap)
-				continue;
-
-			SPolyRefKey key;
-			key.m_iWorld = aGroupPolies[iPolyData].m_hPoly.m_iWorld;
-			key.m_iPoly = aGroupPolies[iPolyData].m_hPoly.m_iPoly;
-			aLGPolies.push_back(key);
-		}
-	}
-	std::sort(aLGPolies.begin(), aLGPolies.end());
+	CollectLightGroupPolyKeys(m_pWorld, aLGPolies);
 
 	uint32 nCollapsedPolies = 0;
 	uint64 nOrigTexels = 0;
@@ -1810,6 +1930,52 @@ void CLightMapMaker::CollapseUniformLightMaps()
 		: 0;
 	DrawStatusText(eST_Normal, "Uniform lightmaps collapsed: %u / %u polies (texels %I64u -> %I64u, %u%% saved)",
 		nCollapsedPolies, nNumPolies, nOrigTexels, nFinalTexels, nSavedPct);
+}
+
+void CLightMapMaker::AdaptiveDownsampleLightMaps()
+{
+	if (!m_pWorld || m_pWorld->m_LightAnims.GetSize() == 0)
+		return;
+
+	CPreLightAnim *pBaseAnim = m_pWorld->m_LightAnims[0];
+	if (!pBaseAnim || pBaseAnim->m_Frames.GetSize() != 1 || !pBaseAnim->m_Frames[0])
+		return;
+
+	CPreLightFrame *pBaseFrame = pBaseAnim->m_Frames[0];
+	const uint32 nNumPolies = pBaseAnim->m_Polies.GetSize();
+	if (pBaseFrame->m_PolyMaps.GetSize() != nNumPolies || nNumPolies == 0)
+		return;
+
+	std::vector<SPolyRefKey> aLGPolies;
+	CollectLightGroupPolyKeys(m_pWorld, aLGPolies);
+
+	void *pCS = thd_CreateCriticalSection();
+	if (!pCS)
+		return;
+
+	SAdaptiveLMJobState state;
+	state.m_pWorld = m_pWorld;
+	state.m_pBaseAnim = pBaseAnim;
+	state.m_pBaseFrame = pBaseFrame;
+	state.m_pLGPolies = &aLGPolies;
+	state.m_nNumPolies = nNumPolies;
+	state.m_nNextPoly = 0;
+	state.m_pCS = pCS;
+	state.m_nOptimizedPolies = 0;
+	state.m_nOrigTexels = 0;
+	state.m_nFinalTexels = 0;
+
+	const uint32 nChunks = (nNumPolies + 63u) / 64u;
+	const uint32 nThreads = thd_ResolveThreadCount(g_pGlobs->m_nThreads, nChunks, MAX_THREADS);
+	thd_RunWorkers(AdaptiveDownsampleWorker, &state, nThreads);
+
+	thd_DeleteCriticalSection(pCS);
+
+	const uint32 nSavedPct = (state.m_nOrigTexels > 0)
+		? (uint32)(((state.m_nOrigTexels - state.m_nFinalTexels) * 100ull) / state.m_nOrigTexels)
+		: 0;
+	DrawStatusText(eST_Normal, "Adaptive lightmaps downsampled: %u / %u polies (texels %I64u -> %I64u, %u%% saved)",
+		state.m_nOptimizedPolies, nNumPolies, state.m_nOrigTexels, state.m_nFinalTexels, nSavedPct);
 }
 
 

@@ -11,6 +11,45 @@
 #include "StringPrompt.h"
 #include "PackerRegLoc.h"
 
+namespace
+{
+	void SplitPathDirAndStem(const CString& sPath, CString& sOutDir, CString& sOutStem)
+	{
+		int nSlash = max(sPath.ReverseFind('\\'), sPath.ReverseFind('/'));
+		sOutDir = (nSlash >= 0) ? sPath.Left(nSlash + 1) : CString("");
+		CString sName = (nSlash >= 0) ? sPath.Mid(nSlash + 1) : sPath;
+		int nDot = sName.ReverseFind('.');
+		sOutStem = (nDot > 0) ? sName.Left(nDot) : sName;
+	}
+
+	void FormatEscapedStringOption(const char* pszVal, char* pszOutBuffer, uint32 nBufferLen)
+	{
+		if(nBufferLen == 0)
+			return;
+		strncpy(pszOutBuffer, "\"", nBufferLen);
+		if(pszVal)
+		{
+			uint32 nStrLen = (uint32)strlen(pszVal);
+			uint32 nOutLen = 1;
+			for(uint32 i = 0; (i < nStrLen) && (nOutLen < nBufferLen - 1); ++i)
+			{
+				if(pszVal[i] == '\\')
+				{
+					strncat(pszOutBuffer, "\\\\", nBufferLen);
+					nOutLen += 2;
+				}
+				else
+				{
+					strncat(pszOutBuffer, pszVal + i, 1);
+					nOutLen += 1;
+				}
+			}
+		}
+		strncat(pszOutBuffer, "\"", nBufferLen);
+		pszOutBuffer[nBufferLen - 1] = '\0';
+	}
+}
+
 #ifdef _DEBUG
 #define new DEBUG_NEW
 #undef THIS_FILE
@@ -97,6 +136,8 @@ CString BuildFinalCommandString(const char* pszPackerName,
 	}
 	
 	//finally, add the command line on the end
+	if(!sRV.IsEmpty() && (sRV[sRV.GetLength() - 1] != ' '))
+		sRV += " ";
 	sRV += pszCommandLine;
 
 	return sRV;
@@ -235,6 +276,7 @@ BOOL CWinpackerDlg::OnInitDialog()
 	//now we want to load in the values specified by the user
 	CString sFinalCommand = BuildFinalCommandString(m_sPackerName, m_sCommandLine);
 	LoadUserDefaults(sFinalCommand);
+	ApplyAutoOutFilename();
 
 	//update the groups
 	ResetGroupList();
@@ -424,8 +466,8 @@ void CWinpackerDlg::OnGroupChanged(NMHDR* pNmhdr, LRESULT* pResult)
 
 void CWinpackerDlg::OnOK() 
 {
-	//we want to save these settings to the registry
-	CString sSettings = BuildSettingsString();
+	//we want to save these settings to the registry (keep OutFile dynamic unless targeting a custom folder)
+	CString sSettings = BuildSettingsString(true);
 
 	//build up the key name
 	CString sRegKeyName = PACKER_REGISTRY_DIRECTORY;
@@ -497,12 +539,79 @@ bool CWinpackerDlg::LoadUserDefaults(const char* pszDefaults)
 //for this packer
 #define SETTINGS_BUFFER_SIZE			2048
 
-CString CWinpackerDlg::BuildSettingsString()
+void CWinpackerDlg::ApplyAutoOutFilename()
+{
+	if(m_sFileToPack.IsEmpty())
+		return;
+
+	CPackerProperty* pOutProp = m_PropMgr.GetPropList().GetProperty("OutFile");
+	if(!pOutProp || (pOutProp->GetType() != PROPERTY_STRING))
+		return;
+
+	CPackerStringProperty* pOutStr = (CPackerStringProperty*)pOutProp;
+
+	CString sInputDir, sInputStem;
+	SplitPathDirAndStem(m_sFileToPack, sInputDir, sInputStem);
+	if(sInputStem.IsEmpty())
+		return;
+
+	// Respect an explicit non-empty -OutFile specified on the command line (auto-fill filename if it is a folder).
+	CParamList CmdParams(m_sCommandLine);
+	int32 nCmdOutPos = CmdParams.FindParam("-OutFile");
+	if((nCmdOutPos != -1) && ((uint32)(nCmdOutPos + 1) < CmdParams.GetNumParams()))
+	{
+		CString sCmdOut = CmdParams.GetParameter((uint32)(nCmdOutPos + 1));
+		sCmdOut.TrimLeft();
+		sCmdOut.TrimRight();
+		if(!sCmdOut.IsEmpty())
+		{
+			const char chLast = sCmdOut[sCmdOut.GetLength() - 1];
+			if(chLast == '\\' || chLast == '/')
+			{
+				pOutStr->SetValue(sCmdOut + sInputStem + ".dat");
+			}
+			return;
+		}
+	}
+
+	CString sCurOut = pOutStr->GetValue();
+	sCurOut.TrimLeft();
+	sCurOut.TrimRight();
+
+	if(sCurOut.IsEmpty())
+	{
+		pOutStr->SetValue(sInputDir + sInputStem + ".dat");
+		return;
+	}
+
+	const char chLast = sCurOut[sCurOut.GetLength() - 1];
+	if(chLast == '\\' || chLast == '/')
+	{
+		pOutStr->SetValue(sCurOut + sInputStem + ".dat");
+		return;
+	}
+
+	CString sOutDir, sOutStem;
+	SplitPathDirAndStem(sCurOut, sOutDir, sOutStem);
+	if(!sOutDir.IsEmpty())
+	{
+		pOutStr->SetValue(sOutDir + sInputStem + ".dat");
+	}
+	else
+	{
+		pOutStr->SetValue(sInputDir + sInputStem + ".dat");
+	}
+}
+
+CString CWinpackerDlg::BuildSettingsString(bool bStripDefaultOutFile)
 {
 	CString sRV;
 
 	//buffer for values to be saved into
 	char pszBuffer[SETTINGS_BUFFER_SIZE + 1];
+
+	CString sInputDir, sInputStem;
+	SplitPathDirAndStem(m_sFileToPack, sInputDir, sInputStem);
 
 	for(uint32 nCurrProp = 0; nCurrProp < m_PropMgr.GetPropList().GetNumProperties(); nCurrProp++)
 	{
@@ -517,8 +626,31 @@ CString CWinpackerDlg::BuildSettingsString()
 		sRV += pProp->GetName();
 		sRV += " ";
 
-		//now write out its value
-		pProp->SaveValue(pszBuffer, SETTINGS_BUFFER_SIZE);
+		if(bStripDefaultOutFile && (pProp->GetType() == PROPERTY_STRING) && (stricmp(pProp->GetName(), "OutFile") == 0))
+		{
+			CString sOutVal = ((CPackerStringProperty*)pProp)->GetValue();
+			sOutVal.TrimLeft();
+			sOutVal.TrimRight();
+
+			CString sOutDir, sOutStem;
+			SplitPathDirAndStem(sOutVal, sOutDir, sOutStem);
+
+			if(sOutVal.IsEmpty() || sOutDir.IsEmpty() || (sOutDir.CompareNoCase(sInputDir) == 0))
+			{
+				// Same folder as input .lta: save blank so future .lta files stay auto-named in their own folder.
+				FormatEscapedStringOption("", pszBuffer, SETTINGS_BUFFER_SIZE);
+			}
+			else
+			{
+				// Custom folder: persist folder only so future maps keep the folder and auto-name from their .lta stem.
+				FormatEscapedStringOption(sOutDir, pszBuffer, SETTINGS_BUFFER_SIZE);
+			}
+		}
+		else
+		{
+			//now write out its value
+			pProp->SaveValue(pszBuffer, SETTINGS_BUFFER_SIZE);
+		}
 		sRV += pszBuffer;
 		sRV += " ";
 	}
@@ -570,9 +702,11 @@ void CWinpackerDlg::OnButtonLoad()
 		
 		//process the file
 		LoadUserDefaults(sFile);
+		ApplyAutoOutFilename();
 
 		//make sure the control states are in sync
 		m_PropertyWnd.CreatePropertyList(m_PropertyWnd.GetAssociatedGroup());
+		m_PropertyWnd.PropertyModified(NULL);
 	}	
 }
 
@@ -766,6 +900,7 @@ void CWinpackerDlg::OnPresetChanged()
 
 	//load up the options
 	LoadUserDefaults(sPreset);
+	ApplyAutoOutFilename();
 	
 	//update everything
 	m_PropertyWnd.PropertyModified(NULL);

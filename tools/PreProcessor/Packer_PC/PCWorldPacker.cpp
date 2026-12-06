@@ -9,6 +9,8 @@
 #include "filemarker.h"
 #include "PCWorldPacker.h"
 #include "pcrenderworld.h"
+#include "lightmap_compress.h"
+#include <vector>
 
 
 // 33 - Added multiple world models
@@ -76,10 +78,10 @@
 	}
 
 //given a world, it will run through and build a map of 
-static uint32 MergeSurfaces(CPreWorld* pWorld)
+static uint32 MergeSurfaces(CPreWorld* pWorld, bool bTagSurfaces = true)
 {
-	//have it go through and tag used surfaces
-	pWorld->TagUsedSurfaces();
+	if(bTagSurfaces)
+		pWorld->TagUsedSurfaces();
 
 	//allocate a list of surfaces
 	CPreSurface** ppSurfaceList = new CPreSurface* [pWorld->m_Surfaces.GetSize()];
@@ -183,8 +185,102 @@ static bool WriteWorldBspData( CPreWorld* pWorld, CAbstractIO &file )
 
 	SetNodeIndices(pWorld->m_Nodes);
 
-	pWorld->SetupIndexMap( pointsUsed, indexMap, nPointsUsed );
+	// Give each poly and plane its in-memory index first (preserved for SaveRenderData / LightGroups).
+	pWorld->SetPolyWorldIndices();
+	pWorld->SetPolyIndices();
+	pWorld->SetPlaneIndices();
+
+	// Exclude PP_LM_SPLIT render-only duplicates not referenced by any BSP node from PhysicsBSP/.dat WorldModels.
+	std::vector<uint8> aPolyUsed(pWorld->m_Polies.GetSize(), 0);
+	for(pos = pWorld->m_Polies; pos; )
+	{
+		CPrePoly *pCheckPoly = pWorld->m_Polies.GetNext(pos);
+		if(!(pCheckPoly->GetPPFlags() & PP_LM_SPLIT))
+			aPolyUsed[pCheckPoly->m_Index] = 1;
+	}
+	for(pos = pWorld->m_Nodes; pos; )
+	{
+		CNode *pCheckNode = pWorld->m_Nodes.GetNext(pos);
+		if(pCheckNode->m_pPoly && pCheckNode->m_pPoly->m_Index < aPolyUsed.size())
+			aPolyUsed[pCheckNode->m_pPoly->m_Index] = 1;
+	}
+
+	std::vector<uint32> aPolyExportIndex(pWorld->m_Polies.GetSize(), BAD_INDEX);
+	uint32 nExportPolies = 0;
+	uint32 nExportPolyVerts = 0;
+	for(pos = pWorld->m_Polies; pos; )
+	{
+		CPrePoly *pCheckPoly = pWorld->m_Polies.GetNext(pos);
+		if(aPolyUsed[pCheckPoly->m_Index])
+		{
+			aPolyExportIndex[pCheckPoly->m_Index] = nExportPolies++;
+			nExportPolyVerts += pCheckPoly->NumVerts();
+		}
+	}
+
+	// Build vertex index map strictly over exported polies.
+	pointsUsed.SetSize(pWorld->m_Points.GetSize());
+	indexMap.SetSize(pWorld->m_Points.GetSize());
+	if(pWorld->m_Points.GetSize() > 0)
+		memset(pointsUsed.GetArray(), 0, pWorld->m_Points.GetSize());
+	for(i = 0; i < indexMap; i++)
+		indexMap[i] = i;
+	for(pos = pWorld->m_Polies; pos; )
+	{
+		CPrePoly *pCheckPoly = pWorld->m_Polies.GetNext(pos);
+		if(!aPolyUsed[pCheckPoly->m_Index])
+			continue;
+		for(k = 0; k < pCheckPoly->NumVerts(); k++)
+			pointsUsed[pCheckPoly->Index(k)] = TRUE;
+	}
+	uint32 nSubtract = 0;
+	nPointsUsed = 0;
+	for(i = 0; i < pointsUsed; i++)
+	{
+		if(pointsUsed[i])
+			++nPointsUsed;
+		else
+			++nSubtract;
+		indexMap[i] -= nSubtract;
+	}
 	pWorld->m_nPointsSaved = nPointsUsed;
+
+	// Tag used surfaces strictly over exported polies before merging.
+	for(pos = pWorld->m_Surfaces; pos; )
+		pWorld->m_Surfaces.GetNext(pos)->m_bUsed = FALSE;
+	for(pos = pWorld->m_Polies; pos; )
+	{
+		CPrePoly *pCheckPoly = pWorld->m_Polies.GetNext(pos);
+		if(aPolyUsed[pCheckPoly->m_Index] && pCheckPoly->GetSurface())
+			pCheckPoly->GetSurface()->m_bUsed = TRUE;
+	}
+	nUsedSurfaces = MergeSurfaces(pWorld, false);
+
+	// Track used planes strictly over exported surfaces/polies.
+	std::vector<uint8> aPlaneUsed(pWorld->m_Planes.GetSize(), 0);
+	for(pos = pWorld->m_Surfaces; pos; )
+	{
+		CPreSurface *pCheckSurf = pWorld->m_Surfaces.GetNext(pos);
+		if(pCheckSurf->m_bUsed && pCheckSurf->m_pPlane && pCheckSurf->m_pPlane->GetIndex() < aPlaneUsed.size())
+			aPlaneUsed[pCheckSurf->m_pPlane->GetIndex()] = 1;
+	}
+	for(pos = pWorld->m_Polies; pos; )
+	{
+		CPrePoly *pCheckPoly = pWorld->m_Polies.GetNext(pos);
+		if(aPolyUsed[pCheckPoly->m_Index] && pCheckPoly->GetSurface() && pCheckPoly->GetSurface()->m_pPlane &&
+			pCheckPoly->GetSurface()->m_pPlane->GetIndex() < aPlaneUsed.size())
+		{
+			aPlaneUsed[pCheckPoly->GetSurface()->m_pPlane->GetIndex()] = 1;
+		}
+	}
+	std::vector<uint32> aPlaneExportIndex(pWorld->m_Planes.GetSize(), BAD_INDEX);
+	uint32 nExportPlanes = 0;
+	for(pos = pWorld->m_Planes.GetHeadPosition(); pos; )
+	{
+		CPrePlane *pCheckPlane = pWorld->m_Planes.GetNext(pos);
+		if(aPlaneUsed[pCheckPlane->GetIndex()])
+			aPlaneExportIndex[pCheckPlane->GetIndex()] = nExportPlanes++;
+	}
 	
 	file << pWorld->m_WorldInfoFlags;
 	// Write the name (mainly used for WorldModels).
@@ -193,21 +289,20 @@ static bool WriteWorldBspData( CPreWorld* pWorld, CAbstractIO &file )
 	// Tells where the client data is.
 	file << nPointsUsed;
 
-	file << (uint32)pWorld->m_Planes.GetSize();
+	file << nExportPlanes;
 	
-	nUsedSurfaces = MergeSurfaces(pWorld);
 	file << nUsedSurfaces;
 
 	//write out how many portals...but the engine doesn't support portals anymore, so just write
 	//out 0
 	file << (uint32)0;		
 
-	file << pWorld->m_Polies.GetSize();
+	file << nExportPolies;
 
 	//write out how many leaves. But the engine doesn't use these either, so just write 0
 	file << (uint32)0;
 
-	file << pWorld->NumPolyVerts();
+	file << nExportPolyVerts;
 
 	//we also don't care about the visible list size
 	file << (uint32)0;
@@ -247,30 +342,25 @@ static bool WriteWorldBspData( CPreWorld* pWorld, CAbstractIO &file )
 
 	uint32 nPolyVertCountStart = file.GetCurPos();
 
-
-	// Give each poly its index.
-	pWorld->SetPolyWorldIndices();
-	pWorld->SetPolyIndices();
-	
-	// Give each plane its indices.
-	pWorld->SetPlaneIndices();
-
-	// Write out the number of indices for polies.
+	// Write out the number of indices for exported polies.
 	for(pos = pWorld->m_Polies; pos; )
 	{
 		CPrePoly* pPrePoly = pWorld->m_Polies.GetNext(pos);
-		file << (BYTE)pPrePoly->NumVerts();
+		if(aPolyUsed[pPrePoly->m_Index])
+			file << (BYTE)pPrePoly->NumVerts();
 	}
 
 	uint32 nPlaneStart = file.GetCurPos();
 
-	// Write out the planes.
+	// Write out the exported planes.
 	for( pos = pWorld->m_Planes.GetHeadPosition(); pos; )
 	{
 		pPlane = pWorld->m_Planes.GetNext( pos );
-
-		SaveVector( file, float, pPlane->m_Normal );
-		file << (float)pPlane->m_Dist;
+		if(aPlaneUsed[pPlane->GetIndex()])
+		{
+			SaveVector( file, float, pPlane->m_Normal );
+			file << (float)pPlane->m_Dist;
+		}
 	}
 
 	uint32 nSurfaceStart = file.GetCurPos();
@@ -290,17 +380,19 @@ static bool WriteWorldBspData( CPreWorld* pWorld, CAbstractIO &file )
 
 	uint32 nPolygonStart = file.GetCurPos();
 
-	// Save the polygons.
+	// Save the exported polygons.
 	curPoly = 0;
 	for(pos = pWorld->m_Polies; pos; )
 	{
 		pPoly = pWorld->m_Polies.GetNext(pos);
+		if(!aPolyUsed[pPoly->m_Index])
+			continue;
 
-		ASSERT(pPoly->m_Index == curPoly);
+		ASSERT(aPolyExportIndex[pPoly->m_Index] == curPoly);
 	
-		// Surface index.
+		// Surface index & exported plane index.
 		file << (uint32)pPoly->GetSurface()->m_UseIndex;
-		file << (uint32)pPoly->GetSurface()->m_pPlane->GetIndex();
+		file << (uint32)aPlaneExportIndex[pPoly->GetSurface()->m_pPlane->GetIndex()];
 
 		// Write the vertices.
 		for(k=0; k < pPoly->NumVerts(); k++)
@@ -318,11 +410,10 @@ static bool WriteWorldBspData( CPreWorld* pWorld, CAbstractIO &file )
 	{
 		pNode = pWorld->m_Nodes.GetNext(pos);
 		
-		//index = m_Polies.FindElement( pNode->m_pPoly );
-		index = pNode->m_pPoly->m_Index;
+		index = aPolyExportIndex[pNode->m_pPoly->m_Index];
 		ASSERT( index != BAD_INDEX );
 		file << index;
-		ASSERT(index < pWorld->m_Polies.GetSize());
+		ASSERT(index < nExportPolies);
 		
 		//the leaves are no longer read in by the engine
 		file << (WORD)0;
@@ -420,17 +511,19 @@ static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 
 
 		// Run through the input buffer...
 		uint32 x			= X;				// To make sure we don't cross an X boundry (see note above)...
-		for (uint32 nCurrPel = 0; nCurrPel < nBufferLen; nCurrPel += 3) {
+		const uint32 k_nLightGridMaxDelta = 2u;
+		uint32 nCurrPel = 0;
+		for (; nCurrPel < nBufferLen; nCurrPel += 3) {
 			uint32 nRunLen = 1;					// Run length...
+			SBoundedRGBRun runTracker;
+			runTracker.Init(&pInData[nCurrPel]);
 
 			// Check and see if we are starting a run
 			for (uint32 nRunPel = nCurrPel + 3; nRunPel < nBufferLen; nRunPel += 3, ++nRunLen) {
-				// Check to see if the next data matches the current one...
-				if ((pInData[nCurrPel + 0] != pInData[nRunPel + 0]) || (pInData[nCurrPel + 1] != pInData[nRunPel + 1]) || (pInData[nCurrPel + 2] != pInData[nRunPel + 2])) {
-					break; }					// Different color, bust out
-
-				if (x-nRunLen-nSpanLen == 0) { break; }	// On a boundry, bust on out...
-				if (nRunLen > 127) { break; } }	// Need to make sure that the run length is still in range
+				if (x - nRunLen - nSpanLen == 0) { break; }	// On a boundry, bust on out...
+				if (nRunLen > 127) { break; }				// Need to make sure that the run length is still in range
+				if (!runTracker.TryExtend(&pInData[nRunPel], k_nLightGridMaxDelta)) { break; }
+			}
 
 			if (nRunLen >= 2) {					// See if we hit a run
 				if (nSpanLen > 0) {				// We hit a run - output the old span if we had one
@@ -438,7 +531,9 @@ static bool LightGrid_SaveCompressed(uint8* pInData, uint32 X, uint32 Y, uint32 
 					x -= nSpanLen; nSpanLen = 0; } // Reset the span...
 
 				// Output the run span...
-				LightGrid_OutputSpan(iPass,true, nRunLen, &pInData[nCurrPel], file, &outLen);
+				uint8 runColor[3];
+				runTracker.GetMidpoint(runColor);
+				LightGrid_OutputSpan(iPass,true, nRunLen, runColor, file, &outLen);
 				x -= nRunLen;
 		
 				nSpanLen = 0;					// Start the new span...
