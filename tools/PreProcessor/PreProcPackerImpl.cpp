@@ -10,6 +10,7 @@
 //several categories that the UI fields can go into
 #define PROPTAB_COMMON		"Common"
 #define PROPTAB_ADVANCED	"Advanced"
+#define PROPTAB_LOGGING		"Logging"
 
 CPreProcPackerImpl g_GlobalPacker;
 
@@ -69,8 +70,8 @@ bool CPreProcPackerImpl::RequestUserOptions(IPackerUI* pUI)
 	pUI->CreateProperty(CPackerStringProperty("ProjectPath", "", true, true, "DEdit Project Files(*.dep)|*.dep|All Files(*.*)|*.*||", "Specifies the location of the project resources"), PROPTAB_COMMON);
 
 	//log settings
-	pUI->CreateProperty(CPackerBoolProperty("LogToFile", false, "Logs all output directly to a file. Useful for debugging"), PROPTAB_COMMON);
-	pUI->CreateProperty(CPackerBoolProperty("ErrorLog", false, "Logs all errors to a file"), PROPTAB_COMMON);
+	pUI->CreateProperty(CPackerBoolProperty("LogToFile", true, "Logs all compile output to a timestamped file under the Logs folder"), PROPTAB_COMMON);
+	pUI->CreateProperty(CPackerBoolProperty("ErrorLog", true, "Writes a dedicated _error.log file whenever warnings or errors occur"), PROPTAB_COMMON);
 
 	//process settings
 	pUI->CreateProperty(CPackerBoolProperty("ObjectsOnly", false, "Determines if only objects should be processed"), PROPTAB_COMMON);
@@ -89,7 +90,7 @@ bool CPreProcPackerImpl::RequestUserOptions(IPackerUI* pUI)
 	pUI->CreateProperty(CPackerBoolProperty("Shadows", true, "If lights should be blocked by objects, causing shadows in a level"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("VertexLightingOnly", false, "If only lighting values should be taken at vertices. This effectivly disables all lightmapping"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("SuperSample", true, "Specifies that lighting should be done through supersampling, causing multiple samples to be taken per lightmap texel"), PROPTAB_COMMON);
-	pUI->CreateProperty(CPackerRealProperty("NumSamples", 2, true, 0, 9, "Specifies the number of samples that should be taken per lightmap texel"), PROPTAB_COMMON);
+	pUI->CreateProperty(CPackerRealProperty("NumSamples", 1, true, 0, 9, "Specifies the number of samples that should be taken per lightmap texel"), PROPTAB_COMMON);
 	pUI->CreateProperty(CPackerBoolProperty("UseGPU", true, "Use Direct3D 11 Compute Shader GPU acceleration for lighting (auto-falls back to CPU if unavailable)"), PROPTAB_COMMON);
 
 	//------------------------------------------------------------------
@@ -114,6 +115,16 @@ bool CPreProcPackerImpl::RequestUserOptions(IPackerUI* pUI)
 
 	//centering the world around the origin
 	pUI->CreateProperty(CPackerBoolProperty("CenterWorld", true, "This will center the world around the origin in order to reduce numerical accuracy errors"), PROPTAB_ADVANCED);
+
+	//------------------------------------------------------------------
+	//Logging
+	pUI->CreateProperty(CPackerInterfaceProperty("Logging Settings", CPackerInterfaceProperty::TEXT_LEFT), PROPTAB_LOGGING);
+	pUI->CreateReference("Separator", PROPTAB_LOGGING);
+
+	pUI->CreateReference("LogToFile", PROPTAB_LOGGING);
+	pUI->CreateReference("ErrorLog", PROPTAB_LOGGING);
+	pUI->CreateProperty(CPackerStringProperty("LogDir", "", false, true, "__FOLDER__", "Base directory for compile logs (empty = <executable>\\Logs)"), PROPTAB_LOGGING);
+	pUI->CreateProperty(CPackerRealProperty("MaxLogsPerMap", 20, true, 0, 500, "Maximum compile log runs kept per map (0 = Unlimited)"), PROPTAB_LOGGING);
 
 
 	return true;
@@ -160,6 +171,12 @@ bool CPreProcPackerImpl::PropertyChanged(CPackerProperty* pProperty, CPackerProp
 	pPropList->EnableProperty("UseGPU", bLight);
 
 	pPropList->EnableProperty("NumSamples", pPropList->GetBool("SuperSample") && bGenLMaps);
+
+	//------------------------------------------------------------
+	//logging settings
+	bool bAnyLogging = pPropList->GetBool("LogToFile") || pPropList->GetBool("ErrorLog");
+	pPropList->EnableProperty("LogDir", bAnyLogging);
+	pPropList->EnableProperty("MaxLogsPerMap", bAnyLogging);
 
 	return true;
 }
@@ -261,6 +278,10 @@ bool CPreProcPackerImpl::Process(const char* pszFilename, CPackerPropList* pProp
 	//see if we are logging to a file
 	Globs.m_bLogFile = pPropList->GetBool("LogToFile");
 	Globs.m_bErrorLog = pPropList->GetBool("ErrorLog");
+	const char* pszLogDir = pPropList->GetString("LogDir", "");
+	LTStrCpy(Globs.m_LogDir, pszLogDir ? pszLogDir : "", sizeof(Globs.m_LogDir));
+	int32 nMaxLogs = (int32)(pPropList->GetReal("MaxLogsPerMap", 20.0f) + 0.5f);
+	Globs.m_nMaxLogsPerMap = (nMaxLogs < 0) ? 0u : (uint32)nMaxLogs;
 
 	//number of threads to use
 	Globs.m_nThreads = (uint32)pPropList->GetReal("NumThreads");
@@ -269,7 +290,5 @@ bool CPreProcPackerImpl::Process(const char* pszFilename, CPackerPropList* pProp
 	Globs.m_pIOutput = pOutput;
 
 	//now go ahead and do the processing
-	DoProcessing(&Globs);
-
-	return true;
+	return DoProcessing(&Globs);
 }

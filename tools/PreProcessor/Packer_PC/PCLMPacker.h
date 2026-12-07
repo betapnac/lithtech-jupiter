@@ -26,10 +26,8 @@ public:
 	void AddTri(uint32 nTriIndex, const CPrePoly *pPoly);
 	void Pack(CPCRenderTreeNode::TTriList &aTris, uint32 *pNumPages, uint32 *pArea, uint32 *pPageArea);
 
-	// Get the actual data for a lightmap on a given page (spending optional node byte credit to reduce quantization).
-	void CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cSection, int64 *pNodeByteCredit = 0);
-
-	uint32 GetDedupSavedBytes() const { return m_nDedupSavedBytes; }
+	// Get the actual data for a lightmap on a given page
+	void CompressLightmap(uint32 nPage, CPCRenderTreeNode::CSection &cSection);
 
 	typedef std::vector<uint32> TIndexList;
 
@@ -42,26 +40,15 @@ private:
 	{
 		CPolyTrack() :
 			m_nPageIndex(0),
-			m_pLMData(0),
-			m_pShareMaster(0),
-			m_bRotated(false),
-			m_bInLightGroup(false)
+			m_pLMData(0)
 		{
 			m_nMin[0] = 0;
 			m_nMin[1] = 0;
-			m_nSize[0] = 0;
-			m_nSize[1] = 0;
-			m_nPlacedSize[0] = 0;
-			m_nPlacedSize[1] = 0;
 		}
 		uint32 m_nMin[2];
 		uint32 m_nSize[2];
-		uint32 m_nPlacedSize[2];
 		uint32 m_nPageIndex;
 		const CPreLightMap *m_pLMData;
-		CPolyTrack *m_pShareMaster;
-		bool m_bRotated;
-		bool m_bInLightGroup;
 		TIndexList m_aPolyTris;
 	};
 
@@ -70,11 +57,7 @@ private:
 	struct CPolyTrack_SortLargest
 	{
 		bool operator()(const CPolyTrack *pLeft, const CPolyTrack *pRight) {
-			const uint32 lArea = pLeft->m_nSize[0] * pLeft->m_nSize[1];
-			const uint32 rArea = pRight->m_nSize[0] * pRight->m_nSize[1];
-			if (lArea != rArea)
-				return lArea > rArea;
-			return LTMAX(pLeft->m_nSize[0], pLeft->m_nSize[1]) > LTMAX(pRight->m_nSize[0], pRight->m_nSize[1]);
+			return (pLeft->m_nSize[0] * pLeft->m_nSize[1]) > (pRight->m_nSize[0] * pRight->m_nSize[1]);
 		}
 	};
 
@@ -91,8 +74,6 @@ private:
 	TPageList m_aPages;
 
 	TPolyTrackMap m_cPolyMap;
-
-	uint32 m_nDedupSavedBytes;
 };
 
 

@@ -26,6 +26,7 @@ public:
 	CWinpackerDlg(IPackerImpl* pIPacker, CWnd* pParent = NULL);	// standard constructor
 
 	CPackerPropList*	GetPropList();
+	CPropertyMgr&		GetPropMgr() { return m_PropMgr; }
 
 	//this function will build up a string that can be saved out to persist the settings
 	//for this packer
@@ -42,6 +43,15 @@ public:
 
 	//determines if this dialog should immediately end
 	BOOL				m_bSkipDlg;
+
+	//TRUE when editing settings from inside the Batch Queue dialog
+	BOOL				m_bQueueSettingsMode;
+
+	//TRUE when the user clicked Batch Queue... from single-file mode
+	BOOL				m_bOpenQueueRequested;
+
+	//Custom output folder preserved when editing settings in queue mode
+	CString				m_sQueueCustomOutDir;
 
 // Dialog Data
 	//{{AFX_DATA(CWinpackerDlg)
@@ -114,12 +124,23 @@ protected:
 	virtual void OnCancel();
 	afx_msg void OnButtonSave();
 	afx_msg void OnButtonLoad();
+	afx_msg void OnButtonQueue();
 	afx_msg void OnAddPreset();
 	afx_msg void OnRemovePreset();
 	afx_msg void OnPresetChanged();
 	//}}AFX_MSG
 	DECLARE_MESSAGE_MAP()
 };
+
+// Shared command/settings helpers used by CWinpackerDlg, CBatchQueueDlg, and headless batch children
+void	SplitPathDirAndStem(const CString& sPath, CString& sOutDir, CString& sOutStem);
+CString	FormatEscapedCommandArg(const char* pszVal);
+CString	BuildFinalCommandString(const char* pszPackerName, const char* pszCommandLine);
+bool	LoadPackerUserDefaults(CPropertyMgr& PropMgr, const char* pszDefaults);
+void	ApplyAutoOutFilenameToProps(CPropertyMgr& PropMgr, const CString& sFileToPack, const CString& sCommandLine);
+CString	BuildPackerSettingsString(CPropertyMgr& PropMgr, const CString& sFileToPack, bool bStripDefaultOutFile, const char* pszExplicitCustomOutDir = NULL);
+CString	ExtractCustomOutDirFromSettings(const CString& sSettings, const CString& sReferenceFile = "");
+CString	BuildBatchSettingsSummary(CPropertyMgr& PropMgr, const CString& sCustomOutDir);
 
 //{{AFX_INSERT_LOCATION}}
 // Microsoft Visual C++ will insert additional declarations immediately before the previous line.

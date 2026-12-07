@@ -1,6 +1,7 @@
 #ifndef __WINPACKER_H__
 #define __WINPACKER_H__
 
+#include <vector>
 #include "resource.h"		// main symbols
 
 //forward declarations
@@ -22,6 +23,7 @@ public:
 	//{{AFX_VIRTUAL(CWinpackerApp)
 	public:
 	virtual BOOL InitInstance();
+	virtual int ExitInstance();
 	//}}AFX_VIRTUAL
 
 // Implementation
@@ -35,12 +37,15 @@ public:
 	//this will try and get the file to pack. If it is unable to get the file,
 	//it will return false, and the app should exit. Otherwise it will return true
 	//and fill out sFilename with the file to open
-	BOOL	GetFileToPack(const CParamList& ParamList, CString& sFilename);
+	BOOL	GetFilesToPack(const CParamList& ParamList, std::vector<CString>& outFiles, bool bInteractiveBrowse);
 
 	//this will try and get the packer to be used. It will return the success code,
 	//and if successful, will fill out the packer interface
-	BOOL	GetPacker(	const CParamList& ParamList, 
-						const CString& sFilename, IPackerImpl*& pIPacker);
+	BOOL	GetPacker(	const CParamList& ParamList,
+						const CString& sFilename, IPackerImpl*& pIPacker,
+						CString& sOutPackerDir, bool bAllowPrompt = true);
+
+	int		m_nExitCode;
 };
 
 

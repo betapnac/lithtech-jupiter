@@ -39,9 +39,6 @@ public:
 	// Returns NULL if the poly/anim combo isn't found
 	const CPreLightMap *GetPolyLMData(const CPreLightAnim *pLMAnim, const CPrePoly *pPoly) const;
 
-	// Returns true if this polygon receives any dynamic LightGroup updates.
-	bool IsPolyInLightGroup(const CPrePoly *pPoly) const;
-
 private:
 	// Count the number of nodes in the tree
 	uint32 CPCRenderTree::CountNodes();
@@ -56,9 +53,6 @@ private:
 	// We need to keep around the world's light group list for a while during processing...
 	typedef std::vector<CPreLightGroup*> TLightGroupList;
 	TLightGroupList m_aLightGroupList;
-
-	// Sorted (m_iWorld << 32) | m_iPoly keys for O(log N) LightGroup membership checks.
-	std::vector<uint64> m_aLightGroupPolyKeys;
 };
 
 #endif //__PCRenderTree_H__

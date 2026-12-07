@@ -34,6 +34,10 @@ public:
 	//the name of the file being packed
 	CString		m_sFilename;
 
+	//resolved directories for compile logs (per-map folder and root Logs folder)
+	CString		m_sLogDir;
+	CString		m_sLogRootDir;
+
 	//whether or not it should pause at the end or if it should simply close
 	BOOL		m_bPauseWhenDone;
 
@@ -183,6 +187,7 @@ protected:
 	afx_msg void OnTaskChanged();
 	afx_msg void OnThreadPriorityChanged();
 	afx_msg void OnSaveLog();
+	afx_msg void OnOpenLogs();
 	afx_msg void OnChangeMessageFilter();
 	afx_msg void OnSize(UINT nType, int cx, int cy);
 	afx_msg LRESULT OnAddMessage(WPARAM, LPARAM);

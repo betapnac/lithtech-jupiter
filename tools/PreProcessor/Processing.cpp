@@ -35,6 +35,7 @@
 #include "fillingroupobjects.h"
 #include "CenterWorldAroundOrigin.h"
 #include "ApplyRenderGroups.h"
+#include "PreProcLogger.h"
 #include "ipackeroutput.h"
 #include <float.h>
 
@@ -44,10 +45,8 @@
 CEditRegion					*g_InputRegion = NULL;
 CStringHolder				g_StringHolder;
 
-FILE						*g_pLogFile = NULL;
-FILE						*g_pErrorLogFile = NULL;
+static CPreProcLogger		g_Logger;
 
-static char					g_InputFileTitle[MAX_PATH];
 CProcessorGlobs				*g_pGlobs = NULL;
 bool					g_bInFullVis = false;
 
@@ -176,7 +175,18 @@ void InitProcessOptions(CProcessorGlobs *pGlobs, const char* pszInputFile)
 	pGlobs->m_bObjectsOnly				= false;
 	pGlobs->m_bPortals					= true;
 	pGlobs->m_bCenterWorldAroundOrigin	= true;
-	pGlobs->m_nLMNumSamplesOnSide		= 2;
+	pGlobs->m_nLMNumSamplesOnSide		= 1;
+	pGlobs->m_bLogFile					= true;
+	pGlobs->m_bErrorLog					= true;
+	pGlobs->m_LogDir[0]					= '\0';
+	pGlobs->m_nMaxLogsPerMap			= 20;
+	pGlobs->m_nInputPolies				= 0;
+	pGlobs->m_nInputVertices			= 0;
+	pGlobs->m_nInputObjects				= 0;
+	pGlobs->m_nOutputPolies				= 0;
+	pGlobs->m_nOutputVertices			= 0;
+	pGlobs->m_TreeDepth					= 0;
+	pGlobs->m_LMDataSize				= 0;
 
 	LTStrCpy(pGlobs->m_ProjectDir, ".", sizeof(pGlobs->m_ProjectDir));
 	LTStrCpy(pGlobs->m_InputFile, pszInputFile, sizeof(pGlobs->m_InputFile));
@@ -212,61 +222,13 @@ void InitProcessOptions(CProcessorGlobs *pGlobs, const char* pszInputFile)
 	}
 }
 
-static void OpenLogFile(const char* pszPostFix, FILE*& OutFp, bool bDateTimeStamp)
-{
-	char	testFilename[MAX_PATH + 1];
-	uint32	i;
-	FILE	*fp;
-
-	//default it to NULL
-	OutFp = NULL;
-
-	// Find a free file.
-	for(i=0; i < 5000; i++)
-	{
-		LTSNPrintF(testFilename, sizeof(testFilename), "%s%s_%d.log", g_InputFileTitle, pszPostFix, i);
-		fp = fopen(testFilename, "rt");
-		if(!fp)
-			break;
-	}
-
-	LTSNPrintF(testFilename, sizeof(testFilename), "%s%s_%d.log", g_InputFileTitle, pszPostFix, i);
-	OutFp = fopen(testFilename, "wt");
-	
-	//write out a date/time stamp for this log
-	if(OutFp && bDateTimeStamp)
-	{
-		char			timeString[128], dateString[128];
-
-		thd_GetTimeString(timeString);
-		thd_GetDateString(dateString);
-
-		fprintf(OutFp, "Log file created on %s at %s\r\n", dateString, timeString);
-	}
-}
-
-
-static void CloseLogFiles()
-{
-	if(g_pLogFile)
-	{
-		fclose(g_pLogFile);
-		g_pLogFile = NULL;
-	}
-
-	if(g_pErrorLogFile)
-	{
-		fclose(g_pErrorLogFile);
-		g_pErrorLogFile = NULL;
-	}
-}
-
 void ActivateTask(const char* pszTask)
 {
 	//try activating the task. If it fails, we need to add it
 	ASSERT(g_pGlobs);
 	ASSERT(g_pGlobs->m_pIOutput);
 
+	g_Logger.SetTask(pszTask);
 	g_pGlobs->m_pIOutput->CreateTask(pszTask);
 	g_pGlobs->m_pIOutput->ActivateTask(pszTask);
 }
@@ -277,6 +239,7 @@ void ActivateSubTask(const char* pszSubTask)
 	ASSERT(g_pGlobs);
 	ASSERT(g_pGlobs->m_pIOutput);
 
+	g_Logger.SetSubTask(pszSubTask);
 	g_pGlobs->m_pIOutput->ActivateSubTask(pszSubTask);
 }
 
@@ -290,13 +253,12 @@ void SetProgressBar(float percent)
 
 void InternalDrawStatusText(EStatusTextType eType, const char *pMsg, va_list marker)
 {
-	char msg[512];
+	char msg[1024];
 
 	LTVSNPrintF(msg, sizeof(msg), pMsg, marker);
 
-	//see if we need to append a prefix
-	char pszFinalMessage[512];
-	bool bToErrorLog = false;
+	//see if we need to append a prefix for the UI output
+	char pszFinalMessage[1088];
 
 	EMsgType eMsgType = MSG_NORMAL;
 
@@ -305,45 +267,22 @@ void InternalDrawStatusText(EStatusTextType eType, const char *pMsg, va_list mar
 	case eST_Error:
 		LTSNPrintF(pszFinalMessage, sizeof(pszFinalMessage), "Error: %s", msg);
 		eMsgType = MSG_ERROR;
-		bToErrorLog = true;
 		break;
 	case eST_Warning:
 		LTSNPrintF(pszFinalMessage, sizeof(pszFinalMessage), "Warning: %s", msg);
 		eMsgType = MSG_WARNING;
-		bToErrorLog = true;
 		break;
 	default:
 		LTSNPrintF(pszFinalMessage, sizeof(pszFinalMessage), "%s", msg);
 		eMsgType = MSG_NORMAL;
-		bToErrorLog = false;
 		break;
 	}
 
-	//write it out to the log file if it is open
-	if(g_pLogFile)
-	{
-		fprintf(g_pLogFile, "%s\r\n", pszFinalMessage);
-		fflush(g_pLogFile);
-	}
-
-	//now see if it needs to go out to an error log
-	if(bToErrorLog)
-	{
-		//make sure that the file is open
-		if(!g_pErrorLogFile)
-		{
-			OpenLogFile("Error", g_pErrorLogFile, true);
-		}
-
-		if(g_pErrorLogFile)
-		{
-			fprintf(g_pErrorLogFile, "%s\r\n", pszFinalMessage);
-			fflush(g_pErrorLogFile);
-		}
-	}
+	g_Logger.Log(eType, msg);
 
 	//and display it to the output
-	g_pGlobs->m_pIOutput->LogMessage(eMsgType, pszFinalMessage);
+	if(g_pGlobs && g_pGlobs->m_pIOutput)
+		g_pGlobs->m_pIOutput->LogMessage(eMsgType, pszFinalMessage);
 }
 
 
@@ -1108,29 +1047,40 @@ static bool PackForPlatform(CPreMainWorld* pMainWorld, const char* pszPlatform)
 	return bSuccess;
 }
 
-void DoProcessing(CProcessorGlobs *pGlobs)
+bool DoProcessing(CProcessorGlobs *pGlobs)
 {
 	CPreMainWorld	world;
 	uint32			endTime;
 	char			timeString[128], dateString[128];
 	CLightMapMaker	lightMaker;
 	std::vector<CLightingPoint> lightingPoints;
+	bool			bSuccess = false;
 
 	g_pGlobs = pGlobs;
 	g_pGlobs->m_bMakingWorldModel = false;
 
+	// Setup log files before activating the first task so task markers appear in the log.
+	if (!g_Logger.Open(g_pGlobs) && g_pGlobs->m_bLogFile && g_pGlobs->m_pIOutput)
+	{
+		char szWarn[1024];
+		LTSNPrintF(szWarn, sizeof(szWarn), "Warning: Unable to open log file: %s", g_Logger.GetLogFilePath());
+		g_pGlobs->m_pIOutput->LogMessage(MSG_WARNING, szWarn);
+	}
+
 	//start in our very first task
 	ActivateTask("Initializing");
+
+	if (g_Logger.HasLogFile() && g_pGlobs->m_pIOutput)
+	{
+		char szInfo[1024];
+		LTSNPrintF(szInfo, sizeof(szInfo), "Log file: %s", g_Logger.GetLogFilePath());
+		g_pGlobs->m_pIOutput->LogMessage(MSG_NORMAL, szInfo);
+	}
 
 	uint32 startTime = clock();
 
 	// Setup the region.
 	g_InputRegion = new CEditRegion;
-
-	CHelpers::ExtractNames(g_pGlobs->m_InputFile, NULL, NULL, g_InputFileTitle, NULL);
-
-	if(g_pGlobs->m_bLogFile)
-		OpenLogFile("", g_pLogFile, false);
 
 	DrawStatusText(eST_Normal, "Processing %s", g_pGlobs->m_InputFile);
 	DrawStatusText(eST_Normal, "");
@@ -1251,6 +1201,7 @@ void DoProcessing(CProcessorGlobs *pGlobs)
 
 
 	// (Only shows the status text if everything went successfully.)
+	bSuccess = true;
 	endTime = clock();
 
 	DrawStatusText(eST_Normal, "");
@@ -1260,10 +1211,19 @@ void DoProcessing(CProcessorGlobs *pGlobs)
 
 EndProcessorThread:;
 
+	const float fTotalSeconds = (float)(clock() - startTime) / (float)CLOCKS_PER_SEC;
+	if (g_Logger.HasErrorLogFile() && g_pGlobs->m_pIOutput)
+	{
+		char szErrNotice[1024];
+		LTSNPrintF(szErrNotice, sizeof(szErrNotice), "Error log: %s", g_Logger.GetErrorLogPath());
+		g_pGlobs->m_pIOutput->LogMessage(MSG_WARNING, szErrNotice);
+	}
+	g_Logger.Close(bSuccess, fTotalSeconds, g_pGlobs);
+
 	g_InputRegion->Term();
 	delete g_InputRegion;
 
 	thd_Term();
 
-	CloseLogFiles();
+	return bSuccess;
 }

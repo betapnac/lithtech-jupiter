@@ -11,43 +11,47 @@
 #include "StringPrompt.h"
 #include "PackerRegLoc.h"
 
-namespace
+void SplitPathDirAndStem(const CString& sPath, CString& sOutDir, CString& sOutStem)
 {
-	void SplitPathDirAndStem(const CString& sPath, CString& sOutDir, CString& sOutStem)
-	{
-		int nSlash = max(sPath.ReverseFind('\\'), sPath.ReverseFind('/'));
-		sOutDir = (nSlash >= 0) ? sPath.Left(nSlash + 1) : CString("");
-		CString sName = (nSlash >= 0) ? sPath.Mid(nSlash + 1) : sPath;
-		int nDot = sName.ReverseFind('.');
-		sOutStem = (nDot > 0) ? sName.Left(nDot) : sName;
-	}
+	int nSlash = max(sPath.ReverseFind('\\'), sPath.ReverseFind('/'));
+	sOutDir = (nSlash >= 0) ? sPath.Left(nSlash + 1) : CString("");
+	CString sName = (nSlash >= 0) ? sPath.Mid(nSlash + 1) : sPath;
+	int nDot = sName.ReverseFind('.');
+	sOutStem = (nDot > 0) ? sName.Left(nDot) : sName;
+}
 
-	void FormatEscapedStringOption(const char* pszVal, char* pszOutBuffer, uint32 nBufferLen)
+static void FormatEscapedStringOption(const char* pszVal, char* pszOutBuffer, uint32 nBufferLen)
+{
+	if(nBufferLen == 0)
+		return;
+	strncpy(pszOutBuffer, "\"", nBufferLen);
+	if(pszVal)
 	{
-		if(nBufferLen == 0)
-			return;
-		strncpy(pszOutBuffer, "\"", nBufferLen);
-		if(pszVal)
+		uint32 nStrLen = (uint32)strlen(pszVal);
+		uint32 nOutLen = 1;
+		for(uint32 i = 0; (i < nStrLen) && (nOutLen < nBufferLen - 1); ++i)
 		{
-			uint32 nStrLen = (uint32)strlen(pszVal);
-			uint32 nOutLen = 1;
-			for(uint32 i = 0; (i < nStrLen) && (nOutLen < nBufferLen - 1); ++i)
+			if(pszVal[i] == '\\')
 			{
-				if(pszVal[i] == '\\')
-				{
-					strncat(pszOutBuffer, "\\\\", nBufferLen);
-					nOutLen += 2;
-				}
-				else
-				{
-					strncat(pszOutBuffer, pszVal + i, 1);
-					nOutLen += 1;
-				}
+				strncat(pszOutBuffer, "\\\\", nBufferLen);
+				nOutLen += 2;
+			}
+			else
+			{
+				strncat(pszOutBuffer, pszVal + i, 1);
+				nOutLen += 1;
 			}
 		}
-		strncat(pszOutBuffer, "\"", nBufferLen);
-		pszOutBuffer[nBufferLen - 1] = '\0';
 	}
+	strncat(pszOutBuffer, "\"", nBufferLen);
+	pszOutBuffer[nBufferLen - 1] = '\0';
+}
+
+CString FormatEscapedCommandArg(const char* pszVal)
+{
+	char szBuf[1024];
+	FormatEscapedStringOption(pszVal ? pszVal : "", szBuf, sizeof(szBuf));
+	return CString(szBuf);
 }
 
 #ifdef _DEBUG
@@ -147,7 +151,9 @@ CWinpackerDlg::CWinpackerDlg(IPackerImpl* pIPacker, CWnd* pParent) :
 	CDialog(CWinpackerDlg::IDD, pParent),
 	m_pIPacker(pIPacker),
 	m_PropertyWnd(pIPacker, &m_PropMgr),
-	m_bSkipDlg(FALSE)
+	m_bSkipDlg(FALSE),
+	m_bQueueSettingsMode(FALSE),
+	m_bOpenQueueRequested(FALSE)
 {
 	//{{AFX_DATA_INIT(CWinpackerDlg)
 		// NOTE: the ClassWizard will add member initialization here
@@ -229,6 +235,7 @@ BEGIN_MESSAGE_MAP(CWinpackerDlg, CDialog)
 	ON_NOTIFY(TCN_SELCHANGE, IDC_TAB_GROUPS, OnGroupChanged)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE, OnButtonSave)
 	ON_BN_CLICKED(IDC_BUTTON_LOAD, OnButtonLoad)
+	ON_BN_CLICKED(IDC_BUTTON_QUEUE, OnButtonQueue)
 	ON_BN_CLICKED(IDC_BUTTON_ADD_PRESET, OnAddPreset)
 	ON_BN_CLICKED(IDC_BUTTON_REMOVE_PRESET, OnRemovePreset)
 	ON_CBN_SELCHANGE(IDC_COMBO_PRESETS, OnPresetChanged)
@@ -299,13 +306,25 @@ BOOL CWinpackerDlg::OnInitDialog()
 
 	//set the title bar text
 	CString sTitle;
-	sTitle.Format("%s - %s", m_sPackerName, m_sFileToPack);
+	if(m_bQueueSettingsMode)
+	{
+		sTitle.Format("%s - Batch Settings", m_sPackerName);
+		SetDlgItemText(IDOK, "OK");
+		if(GetDlgItem(IDC_BUTTON_QUEUE))
+			GetDlgItem(IDC_BUTTON_QUEUE)->ShowWindow(SW_HIDE);
+	}
+	else
+	{
+		sTitle.Format("%s - %s", m_sPackerName, m_sFileToPack);
+	}
 	SetWindowText(sTitle);
 
 	//setup the tooltips
 	m_ToolTip.Create(this);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_SAVE), IDS_TOOLTIP_SAVE_SETTINGS);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_LOAD), IDS_TOOLTIP_LOAD_SETTINGS);
+	if(GetDlgItem(IDC_BUTTON_QUEUE) && !m_bQueueSettingsMode)
+		m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_QUEUE), IDS_TOOLTIP_BATCH_QUEUE);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_COMBO_PRESETS), IDS_TOOLTIP_PRESET_LIST);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_ADD_PRESET), IDS_TOOLTIP_ADD_PRESET);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_REMOVE_PRESET), IDS_TOOLTIP_REMOVE_PRESET);
@@ -486,6 +505,12 @@ void CWinpackerDlg::OnOK()
 	CDialog::OnOK();
 }
 
+void CWinpackerDlg::OnButtonQueue()
+{
+	m_bOpenQueueRequested = TRUE;
+	OnOK();
+}
+
 void CWinpackerDlg::OnCancel()
 {
 	//turn off the tooltips in the property wnd...this avoids an assert
@@ -500,36 +525,27 @@ CPackerPropList* CWinpackerDlg::GetPropList()
 	return &m_PropMgr.GetPropList();
 }
 
-//this will take the command string, break it apart, and use that to override values
-//in the property list
-bool CWinpackerDlg::LoadUserDefaults(const char* pszDefaults)
+bool LoadPackerUserDefaults(CPropertyMgr& PropMgr, const char* pszDefaults)
 {
-	//load up the initial parameters
 	CParamList ParamList;
-	ParamList.Init(pszDefaults);
+	ParamList.Init(pszDefaults ? pszDefaults : "");
 
-	//now run through looking for strings that start with a -
 	for(uint32 nCurrParam = 0; nCurrParam < ParamList.GetNumParams(); nCurrParam++)
 	{
 		CString sParam = ParamList.GetParameter(nCurrParam);
-
-		//remove any whitespace
 		sParam.TrimLeft();
 		sParam.TrimRight();
 
-		//see if it starts with a minus
 		if(sParam.GetLength() && (sParam[0] == '-'))
 		{
-			//trim off the minus, and see if this is an actual property
 			sParam.TrimLeft("-");
 
-			for(uint32 nCurrProp = 0; nCurrProp < m_PropMgr.GetPropList().GetNumProperties(); nCurrProp++)
+			for(uint32 nCurrProp = 0; nCurrProp < PropMgr.GetPropList().GetNumProperties(); nCurrProp++)
 			{
-				CPackerProperty* pProp = m_PropMgr.GetPropList().GetProperty(nCurrProp);
+				CPackerProperty* pProp = PropMgr.GetPropList().GetProperty(nCurrProp);
 				if(stricmp(sParam, pProp->GetName()) == 0)
 				{
-					//we have a match, let the property load itself
-					pProp->LoadValue(	ParamList.GetParameterList() + (nCurrParam + 1), 
+					pProp->LoadValue(	ParamList.GetParameterList() + (nCurrParam + 1),
 										ParamList.GetNumParams() - nCurrParam - 1);
 				}
 			}
@@ -539,28 +555,33 @@ bool CWinpackerDlg::LoadUserDefaults(const char* pszDefaults)
 	return true;
 }
 
+bool CWinpackerDlg::LoadUserDefaults(const char* pszDefaults)
+{
+	return LoadPackerUserDefaults(m_PropMgr, pszDefaults);
+}
+
 //this function will build up a string that can be saved out to persist the settings
 //for this packer
 #define SETTINGS_BUFFER_SIZE			2048
 
-void CWinpackerDlg::ApplyAutoOutFilename()
+void ApplyAutoOutFilenameToProps(CPropertyMgr& PropMgr, const CString& sFileToPack, const CString& sCommandLine)
 {
-	if(m_sFileToPack.IsEmpty())
+	if(sFileToPack.IsEmpty())
 		return;
 
-	CPackerProperty* pOutProp = m_PropMgr.GetPropList().GetProperty("OutFile");
+	CPackerProperty* pOutProp = PropMgr.GetPropList().GetProperty("OutFile");
 	if(!pOutProp || (pOutProp->GetType() != PROPERTY_STRING))
 		return;
 
 	CPackerStringProperty* pOutStr = (CPackerStringProperty*)pOutProp;
 
 	CString sInputDir, sInputStem;
-	SplitPathDirAndStem(m_sFileToPack, sInputDir, sInputStem);
+	SplitPathDirAndStem(sFileToPack, sInputDir, sInputStem);
 	if(sInputStem.IsEmpty())
 		return;
 
 	// Respect an explicit non-empty -OutFile specified on the command line (auto-fill filename if it is a folder).
-	CParamList CmdParams(m_sCommandLine);
+	CParamList CmdParams(sCommandLine);
 	int32 nCmdOutPos = CmdParams.FindParam("-OutFile");
 	if((nCmdOutPos != -1) && ((uint32)(nCmdOutPos + 1) < CmdParams.GetNumParams()))
 	{
@@ -607,25 +628,30 @@ void CWinpackerDlg::ApplyAutoOutFilename()
 	}
 }
 
-CString CWinpackerDlg::BuildSettingsString(bool bStripDefaultOutFile)
+void CWinpackerDlg::ApplyAutoOutFilename()
+{
+	ApplyAutoOutFilenameToProps(m_PropMgr, m_sFileToPack, m_sCommandLine);
+}
+
+CString BuildPackerSettingsString(CPropertyMgr& PropMgr, const CString& sFileToPack, bool bStripDefaultOutFile, const char* pszExplicitCustomOutDir)
 {
 	CString sRV;
-
-	//buffer for values to be saved into
 	char pszBuffer[SETTINGS_BUFFER_SIZE + 1];
 
 	CString sInputDir, sInputStem;
-	SplitPathDirAndStem(m_sFileToPack, sInputDir, sInputStem);
+	SplitPathDirAndStem(sFileToPack, sInputDir, sInputStem);
 
-	for(uint32 nCurrProp = 0; nCurrProp < m_PropMgr.GetPropList().GetNumProperties(); nCurrProp++)
+	CString sOverrideDir = pszExplicitCustomOutDir ? pszExplicitCustomOutDir : "";
+	sOverrideDir.TrimLeft();
+	sOverrideDir.TrimRight();
+
+	for(uint32 nCurrProp = 0; nCurrProp < PropMgr.GetPropList().GetNumProperties(); nCurrProp++)
 	{
-		CPackerProperty* pProp = m_PropMgr.GetPropList().GetProperty(nCurrProp);
+		CPackerProperty* pProp = PropMgr.GetPropList().GetProperty(nCurrProp);
 
-		//skip over UI properties
 		if(pProp->GetType() == PROPERTY_INTERFACE)
 			continue;
 
-		//tack on the property name
 		sRV += "-";
 		sRV += pProp->GetName();
 		sRV += " ";
@@ -639,28 +665,137 @@ CString CWinpackerDlg::BuildSettingsString(bool bStripDefaultOutFile)
 			CString sOutDir, sOutStem;
 			SplitPathDirAndStem(sOutVal, sOutDir, sOutStem);
 
-			if(sOutVal.IsEmpty() || sOutDir.IsEmpty() || (sOutDir.CompareNoCase(sInputDir) == 0))
+			if(sOutVal.IsEmpty() || sOutDir.IsEmpty())
 			{
-				// Same folder as input .lta: save blank so future .lta files stay auto-named in their own folder.
+				FormatEscapedStringOption("", pszBuffer, SETTINGS_BUFFER_SIZE);
+			}
+			else if(!sOverrideDir.IsEmpty() && (sOutDir.CompareNoCase(sOverrideDir) == 0))
+			{
+				// Keep explicitly chosen custom folder even if it matches the reference file's directory.
+				FormatEscapedStringOption(sOutDir, pszBuffer, SETTINGS_BUFFER_SIZE);
+			}
+			else if(!sInputDir.IsEmpty() && (sOutDir.CompareNoCase(sInputDir) == 0))
+			{
 				FormatEscapedStringOption("", pszBuffer, SETTINGS_BUFFER_SIZE);
 			}
 			else
 			{
-				// Custom folder: persist folder only so future maps keep the folder and auto-name from their .lta stem.
 				FormatEscapedStringOption(sOutDir, pszBuffer, SETTINGS_BUFFER_SIZE);
 			}
 		}
 		else
 		{
-			//now write out its value
 			pProp->SaveValue(pszBuffer, SETTINGS_BUFFER_SIZE);
 		}
 		sRV += pszBuffer;
 		sRV += " ";
 	}
 
-	//success
 	return sRV;
+}
+
+CString ExtractCustomOutDirFromSettings(const CString& sSettings, const CString& sReferenceFile)
+{
+	CParamList Params(sSettings);
+	int32 nPos = Params.FindParam("-OutFile");
+	if((nPos == -1) || ((uint32)(nPos + 1) >= Params.GetNumParams()))
+		return CString("");
+
+	CString sOut = Params.GetParameter((uint32)(nPos + 1));
+	sOut.TrimLeft();
+	sOut.TrimRight();
+	if(sOut.IsEmpty())
+		return CString("");
+
+	const char chLast = sOut[sOut.GetLength() - 1];
+	if(chLast != '\\' && chLast != '/')
+	{
+		CString sDir, sStem;
+		SplitPathDirAndStem(sOut, sDir, sStem);
+		sOut = sDir;
+	}
+
+	if(!sOut.IsEmpty() && !sReferenceFile.IsEmpty())
+	{
+		CString sRefDir, sRefStem;
+		SplitPathDirAndStem(sReferenceFile, sRefDir, sRefStem);
+		if(!sRefDir.IsEmpty() && (sOut.CompareNoCase(sRefDir) == 0))
+			return CString("");
+	}
+
+	if(!sOut.IsEmpty())
+	{
+		const char chTail = sOut[sOut.GetLength() - 1];
+		if(chTail != '\\' && chTail != '/')
+			sOut += "\\";
+	}
+	return sOut;
+}
+
+CString BuildBatchSettingsSummary(CPropertyMgr& PropMgr, const CString& sCustomOutDir)
+{
+	CPackerPropList& List = PropMgr.GetPropList();
+	auto GetBoolOpt = [&](const char* pszName, bool bFallback) -> bool
+	{
+		CPackerProperty* pProp = List.GetProperty(pszName);
+		if(pProp && (pProp->GetType() == PROPERTY_BOOL))
+			return ((CPackerBoolProperty*)pProp)->GetValue();
+		return bFallback;
+	};
+	auto GetRealOpt = [&](const char* pszName, float fFallback) -> float
+	{
+		CPackerProperty* pProp = List.GetProperty(pszName);
+		if(pProp && (pProp->GetType() == PROPERTY_REAL))
+			return ((CPackerRealProperty*)pProp)->GetValue();
+		return fFallback;
+	};
+
+	const bool bObjOnly = GetBoolOpt("ObjectsOnly", false);
+	const bool bLight = !bObjOnly && GetBoolOpt("ApplyLighting", true);
+	const bool bGPU = bLight && GetBoolOpt("UseGPU", true);
+	const bool bShadows = bLight && GetBoolOpt("Shadows", true);
+	const bool bSuper = bLight && !GetBoolOpt("VertexLightingOnly", false) && GetBoolOpt("SuperSample", true);
+	const int nSamples = (int)(GetRealOpt("NumSamples", 2.0f) + 0.5f);
+	const int nThreads = (int)(GetRealOpt("NumThreads", 0.0f) + 0.5f);
+
+	CString sOutMode = sCustomOutDir.IsEmpty() ? CString("Auto (.lta dir)") : sCustomOutDir;
+	CString sThreads;
+	if(nThreads <= 0)
+		sThreads = "Auto";
+	else
+		sThreads.Format("%d", nThreads);
+
+	CString sSummary;
+	if(bObjOnly)
+	{
+		sSummary.Format("ObjectsOnly: On | Threads: %s | Output: %s", (const char*)sThreads, (const char*)sOutMode);
+	}
+	else if(!bLight)
+	{
+		sSummary.Format("Lighting: Off | Threads: %s | Output: %s", (const char*)sThreads, (const char*)sOutMode);
+	}
+	else
+	{
+		CString sSS;
+		if(bSuper)
+			sSS.Format("%dx", nSamples);
+		else
+			sSS = "Off";
+
+		sSummary.Format("Light: On | GPU: %s | SuperSample: %s | Shadows: %s | Threads: %s",
+			bGPU ? "On" : "Off",
+			(const char*)sSS,
+			bShadows ? "On" : "Off",
+			(const char*)sThreads);
+	}
+
+	return sSummary;
+}
+
+CString CWinpackerDlg::BuildSettingsString(bool bStripDefaultOutFile)
+{
+	const char* pszOverride = m_bQueueSettingsMode ? (const char*)m_sQueueCustomOutDir : NULL;
+	return BuildPackerSettingsString(m_PropMgr, m_sFileToPack, bStripDefaultOutFile, pszOverride);
 }
 
 

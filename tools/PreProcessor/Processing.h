@@ -83,6 +83,12 @@
 		//see if we are logging to an error file
 		bool	m_bErrorLog;
 
+		//custom base log directory (empty = <exe>\Logs)
+		char	m_LogDir[MAX_PATH];
+
+		//max compile log runs kept per map (0 = unlimited)
+		uint32	m_nMaxLogsPerMap;
+
 		//number of threads to use
 		uint32	m_nThreads;
 
@@ -117,7 +123,7 @@
 	void InitProcessOptions(CProcessorGlobs *pGlobs, const char* pszInputFile);
 
 	// Do all the processing.
-	void DoProcessing(CProcessorGlobs *pGlobs);
+	bool DoProcessing(CProcessorGlobs *pGlobs);
 
 	#ifdef DrawStatusText
 		#undef DrawStatusText

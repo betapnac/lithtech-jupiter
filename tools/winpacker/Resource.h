@@ -34,12 +34,15 @@
 #define IDS_TOOLTIP_MSGOPT_COLOR        127
 #define IDR_MAINFRAME                   128
 #define IDS_TOOLTIP_MSGOPT_PREFIX       128
+#define IDS_TOOLTIP_BATCH_QUEUE         129
+#define IDS_TOOLTIP_OPEN_LOGS           130
 #define IDD_BACKEND_DIALOG              129
 #define IDI_LOADICON                    132
 #define IDI_SAVEICON                    133
 #define IDD_STRING_PROMPT               134
 #define IDD_MESSAGE_OPTIONS             135
 #define IDI_OPTIONSICON                 136
+#define IDD_BATCH_QUEUE_DIALOG          137
 #define IDC_BUTTON_SAVE                 1000
 #define IDC_BUTTON_LOAD                 1001
 #define IDC_BUTTON_OPTIONS              1002
@@ -64,14 +67,47 @@
 #define IDC_EDIT_PREFIX                 1021
 #define IDC_BUTTON_COLOR                1022
 #define IDC_STATIC_PRIORITY             1023
+#define IDC_BUTTON_QUEUE                1024
+#define IDC_STATIC_BATCH_GROUP          1025
+#define IDC_STATIC_BATCH_SETTINGS       1026
+#define IDC_BUTTON_BATCH_SETTINGS       1027
+#define IDC_STATIC_BATCH_OUTLBL         1028
+#define IDC_EDIT_BATCH_OUTDIR           1029
+#define IDC_BUTTON_BATCH_OUTBROWSE      1030
+#define IDC_BUTTON_BATCH_OUTAUTO        1031
+#define IDC_CHECK_CONTINUE_ON_ERROR     1032
+#define IDC_STATIC_QUEUE_GROUP          1033
+#define IDC_LIST_BATCH_QUEUE            1034
+#define IDC_BUTTON_QUEUE_ADD            1035
+#define IDC_BUTTON_QUEUE_ADD_FOLDER     1036
+#define IDC_BUTTON_QUEUE_REMOVE         1037
+#define IDC_BUTTON_QUEUE_UP             1038
+#define IDC_BUTTON_QUEUE_DOWN           1039
+#define IDC_BUTTON_QUEUE_CLEAR_DONE     1040
+#define IDC_BUTTON_QUEUE_RESET_STATUS   1041
+#define IDC_STATIC_BATCH_TASK           1042
+#define IDC_STATIC_BATCH_OVERALL        1043
+#define IDC_STATIC_BATCH_CUR_TASK       1044
+#define IDC_STATIC_BATCH_TOTLBL         1045
+#define IDC_PROGRESS_BATCH_TOTAL        1046
+#define IDC_STATIC_BATCH_FILLBL         1047
+#define IDC_PROGRESS_BATCH_FILE         1048
+#define IDC_EDIT_BATCH_LOG              1049
+#define IDC_BUTTON_BATCH_SAVELOG        1050
+#define IDC_BUTTON_BATCH_CLEARLOG       1051
+#define IDC_BUTTON_BATCH_STOP_AFTER     1052
+#define IDC_BUTTON_BATCH_ABORT          1053
+#define IDC_BUTTON_BATCH_START          1054
+#define IDC_BUTTON_OPEN_LOGS            1055
+#define IDC_BUTTON_BATCH_OPENLOGS       1056
 
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        137
+#define _APS_NEXT_RESOURCE_VALUE        138
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1024
+#define _APS_NEXT_CONTROL_VALUE         1057
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

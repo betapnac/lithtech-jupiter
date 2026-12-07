@@ -7,6 +7,7 @@
 #include "PackerProperty.h"
 #include "IPackerImpl.h"
 #include "PropertyMgr.h"
+#include "DirDialog.h"
 #include <math.h>
 
 #ifdef _DEBUG
@@ -508,7 +509,10 @@ void CPropertyWnd::CreatePropertyControls(CPackerProperty* pProp, uint32 nProp, 
 					m_pPropControl[nProp][1] = pNewButton;
 
 					//setup the button's tooltip
-					m_ToolTip.AddWindowTool(pNewButton, IDS_TOOLTIP_BROWSE_FOR_FILE);
+					if(pString->GetFileFilter() && stricmp(pString->GetFileFilter(), "__FOLDER__") == 0)
+						m_ToolTip.AddWindowTool(pNewButton, "Browse for folder");
+					else
+						m_ToolTip.AddWindowTool(pNewButton, IDS_TOOLTIP_BROWSE_FOR_FILE);
 				}					
 			}
 		}
@@ -673,8 +677,28 @@ BOOL CPropertyWnd::OnCommand(WPARAM wParam, LPARAM lParam)
 			else if((nControlIndex == 1) && (nNotifyCode == BN_CLICKED))
 			{
 				//they clicked on the browse button, so we need to provide them
-				//with the file open dialog
+				//with a folder or file dialog
 				ASSERT(pString->IsFilename());
+
+				if(pString->GetFileFilter() && stricmp(pString->GetFileFilter(), "__FOLDER__") == 0)
+				{
+					CDirDialog DirDlg;
+					DirDlg.m_strTitle.Format("Select %s", pString->GetName());
+
+					CString sCur = pString->GetValue();
+					sCur.TrimLeft();
+					sCur.TrimRight();
+					while(sCur.GetLength() > 3 && (sCur[sCur.GetLength() - 1] == '\\' || sCur[sCur.GetLength() - 1] == '/'))
+						sCur = sCur.Left(sCur.GetLength() - 1);
+					DirDlg.m_strSelDir = sCur;
+
+					if(DirDlg.DoBrowse())
+					{
+						m_pPropControl[nPropIndex][0]->SetWindowText(DirDlg.m_strPath);
+						bModified = true;
+					}
+					break;
+				}
 
 				//the flags for the dialog
 				DWORD nFlags = (pString->IsFileLoad()) ? OFN_FILEMUSTEXIST : OFN_HIDEREADONLY;

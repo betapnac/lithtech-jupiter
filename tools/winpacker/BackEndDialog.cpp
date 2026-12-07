@@ -9,6 +9,7 @@
 #include "PackerPropList.h"
 #include "RegistryUtil.h"
 #include "PackerRegLoc.h"
+#include "LogPathUtil.h"
 #if _MSC_VER >= 1300
 #include <fstream>
 #else
@@ -107,6 +108,7 @@ BEGIN_MESSAGE_MAP(CBackEndDialog, CDialog)
 	ON_LBN_SELCHANGE(IDC_LIST_TASKS, OnTaskChanged)
 	ON_CBN_SELCHANGE(IDC_COMBO_THREAD_PRIORITY, OnThreadPriorityChanged)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE_LOG, OnSaveLog)
+	ON_BN_CLICKED(IDC_BUTTON_OPEN_LOGS, OnOpenLogs)
 	ON_CBN_SELCHANGE(IDC_COMBO_MESSAGE_FILTER, OnChangeMessageFilter)
 	ON_WM_SIZE()
 	ON_MESSAGE(USER_COMMAND_ADD_MESSAGE, OnAddMessage)
@@ -261,6 +263,8 @@ BOOL CBackEndDialog::OnInitDialog()
 	//setup the tooltips
 	m_ToolTip.Create(this);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_SAVE_LOG), IDS_TOOLTIP_SAVE_LOG);
+	if(GetDlgItem(IDC_BUTTON_OPEN_LOGS))
+		m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_OPEN_LOGS), IDS_TOOLTIP_OPEN_LOGS);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_COMBO_THREAD_PRIORITY), IDS_TOOLTIP_THREAD_PRIORITY);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_COMBO_MESSAGE_FILTER), IDS_TOOLTIP_MESSAGE_FILTER);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_PROGRESS_TASK), IDS_TOOLTIP_TASK_PROGRESS);
@@ -445,10 +449,26 @@ void CBackEndDialog::OnCancel()
 	CDialog::OnCancel();
 }
 
+void CBackEndDialog::OnOpenLogs()
+{
+	OpenLogFolderInExplorer(GetSafeHwnd(), m_sLogDir, m_sLogRootDir);
+}
+
 void CBackEndDialog::OnSaveLog() 
 {
-	CFileDialog Dlg(FALSE, "*.txt", NULL, OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT, 
-					"Text Files (*.txt)|*.txt|All Files (*.*)|*.*||");
+	CString sDefaultFile;
+	sDefaultFile.Format("%s_log.txt", (const char*)ExtractLogFileStem(m_sFilename));
+
+	CFileDialog Dlg(FALSE, "txt", sDefaultFile, OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT, 
+					"Text Files (*.txt)|*.txt|Log Files (*.log)|*.log|All Files (*.*)|*.*||");
+
+	CString sInitDir;
+	if(!m_sLogDir.IsEmpty() && GetFileAttributesA(m_sLogDir) != INVALID_FILE_ATTRIBUTES)
+		sInitDir = m_sLogDir;
+	else if(!m_sLogRootDir.IsEmpty() && GetFileAttributesA(m_sLogRootDir) != INVALID_FILE_ATTRIBUTES)
+		sInitDir = m_sLogRootDir;
+	if(!sInitDir.IsEmpty())
+		Dlg.m_ofn.lpstrInitialDir = (const char*)sInitDir;
 
 	if(Dlg.DoModal() == IDOK)
 	{
@@ -462,11 +482,11 @@ void CBackEndDialog::OnSaveLog()
 //saves all the messages and tasks to a file of the specified name
 bool CBackEndDialog::SaveLogToFile(const char* pszFilename)
 {
-	//open up the file and write out all the tasks and all their messages
+	//open in binary mode so explicit \r\n line endings are not doubled to \r\r\n
 #if _MSC_VER >= 1300
-	std::ofstream OutFile(pszFilename);
+	std::ofstream OutFile(pszFilename, std::ios::out | std::ios::binary);
 #else
-	ofstream OutFile(pszFilename);
+	ofstream OutFile(pszFilename, ios::out | ios::binary);
 #endif
 
 	if(OutFile.fail())
@@ -474,22 +494,28 @@ bool CBackEndDialog::SaveLogToFile(const char* pszFilename)
 		return false;
 	}
 
+	OutFile << "LithTech WinPacker Log\r\n";
+	OutFile << "Input File: " << (const char*)m_sFilename << "\r\n";
+	OutFile << "Saved At  : " << (const char*)BuildLogTimestampHuman() << "\r\n";
+	OutFile << "========================================================================\r\n\r\n";
+
 	CTask* pCurrTask = m_pHeadTask;
 
 	while(pCurrTask)
 	{
 		//write out the task title
-		OutFile << "Task: " << pCurrTask->GetName() << "\n\n";
+		OutFile << "Task: " << pCurrTask->GetName() << "\r\n\r\n";
 
 		//write out the messages
 		CTaskMessage* pCurrMsg = pCurrTask->GetMessageHead();
 		
 		while(pCurrMsg)
 		{
-			OutFile << "\t" << FormatFinalMsg(pCurrMsg);
+			OutFile << "\t" << (const char*)FormatFinalMsg(pCurrMsg);
 			pCurrMsg = pCurrMsg->GetNext();
 		}
 
+		OutFile << "\r\n";
 		pCurrTask = pCurrTask->GetNextTask();
 	}
 
@@ -773,7 +799,7 @@ void CBackEndDialog::AddMessageToList(CTaskMessage* pMsg, bool bForceVisible)
 
 	if(bForceVisible)
 	{
-		//pEdit->LineScroll(10000);
+		pEdit->SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
 	}
 }
 
