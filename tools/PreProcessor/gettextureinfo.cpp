@@ -112,6 +112,61 @@ static PReal GetTexLightTokenNumValue(const char* pszToken)
 	return (PReal)atof(&(pszToken[nCurrChar]));
 }
 
+uint16 ParseTextureAlphaRef(const char *pCommandString)
+{
+	if (!pCommandString || pCommandString[0] == '\0')
+		return 0;
+
+	char szCmd[DTX_COMMANDSTRING_LEN + 1];
+	strncpy(szCmd, pCommandString, DTX_COMMANDSTRING_LEN);
+	szCmd[DTX_COMMANDSTRING_LEN] = '\0';
+
+	ConParse cParse;
+	cParse.Init(szCmd);
+	if (cParse.ParseFind("AlphaRef", false, 2))
+	{
+		const int nAlphaRef = atoi(cParse.m_Args[1]);
+		if (nAlphaRef <= 0)
+			return 0;
+		if (nAlphaRef > 255)
+			return 256;
+		return (uint16)nAlphaRef;
+	}
+
+	return 0;
+}
+
+bool ResolveTextureFileName(const char *pProjectDir, const char *pTexName, char *pOutRelPath, size_t nOutRelPathSize)
+{
+	if (!pTexName || !pTexName[0] || !pOutRelPath || nOutRelPathSize == 0)
+		return false;
+
+	pOutRelPath[0] = '\0';
+
+	if (CSpriteFile::IsSprite(pTexName))
+	{
+		if (!pProjectDir || !pProjectDir[0])
+			return false;
+
+		char spritePath[MAX_PATH];
+		LTSNPrintF(spritePath, sizeof(spritePath), "%s\\%s", pProjectDir, pTexName);
+
+		CSpriteFile Sprite;
+		if (!Sprite.Load(spritePath) || Sprite.GetNumFrames() == 0)
+			return false;
+
+		const char *pFrame = Sprite.GetFrame(0);
+		if (!pFrame || !pFrame[0])
+			return false;
+
+		LTStrCpy(pOutRelPath, pFrame, (uint32)nOutRelPathSize);
+		return true;
+	}
+
+	LTStrCpy(pOutRelPath, pTexName, (uint32)nOutRelPathSize);
+	return true;
+}
+
 uint32 GetWorldTextureInfo(CPreWorld *pWorld, CGLinkedList<TInfo*> &theList)
 {
 	GPOS			pos;
@@ -144,31 +199,10 @@ uint32 GetWorldTextureInfo(CPreWorld *pWorld, CGLinkedList<TInfo*> &theList)
 			}
 			else
 			{
-				//see if this is a sprite
-				if(CSpriteFile::IsSprite(Tex.m_pTextureName))
-				{
-					//build up the sprite filename
-					sprintf(fileName, "%s\\%s", g_pGlobs->m_ProjectDir, Tex.m_pTextureName);
+				if(!ResolveTextureFileName(g_pGlobs->m_ProjectDir, Tex.m_pTextureName, pszTextureName, sizeof(pszTextureName)))
+					continue;
 
-					//open up the file
-					CSpriteFile Sprite;
-
-					if(!Sprite.Load(fileName))
-						continue;
-
-					if(Sprite.GetNumFrames() > 0)
-					{
-						//read in the first string
-						strcpy(pszTextureName, Sprite.GetFrame(0));
-					}
-				}
-				else
-				{
-					//we have a texture, so lets copy it over
-					strcpy(pszTextureName, Tex.m_pTextureName);
-				}
-
-				sprintf(fileName, "%s\\%s", g_pGlobs->m_ProjectDir, pszTextureName);
+				LTSNPrintF(fileName, sizeof(fileName), "%s\\%s", g_pGlobs->m_ProjectDir, pszTextureName);
 				
 				pStream = streamsim_Open(fileName, "rb");
 				if(pStream)
@@ -180,6 +214,7 @@ uint32 GetWorldTextureInfo(CPreWorld *pWorld, CGLinkedList<TInfo*> &theList)
 						pFlags->m_Height = pData->m_Header.m_BaseHeight;
 						pFlags->m_pTextureName = (char*)Tex.m_pTextureName;
 						pFlags->m_Flags = (uint16)pData->m_Header.m_UserFlags;
+						pFlags->m_AlphaRef = ParseTextureAlphaRef(pData->m_Header.m_CommandString);
 						theList.Append(pFlags);
 						
 						++nFlagsGotten;

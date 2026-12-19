@@ -346,7 +346,7 @@ protected:
 
 	void BuildAmbientBVH();
 	void BuildLightSolidBSP();
-	void InitGPUBaker(const PrePolyArray &polyList);
+	void InitGPUBaker(const PrePolyArray &polyList, const std::vector<SPolyAlphaMapping> &polyAlphaMappings);
 	void BuildGPULights(bool bOnlyGrid, std::vector<SGpuLight> &outLights) const;
 	uint32 CalcLightIndicesTouchingPoly(CPrePoly *pPoly, const CFullLightMap *pLightMap, uint32 *pLightIndices, uint32 nMaxListSize) const;
 	bool CreateLightGridGPU(const LightTable &Dims, PVector **pTable, bool bAmbient);
@@ -424,8 +424,9 @@ protected:
 	// Length of sunlight rays - based on size of the world.
 	PReal					m_fSunRayLength;
 
-	// Shared volumetric ambient BVH and D3D11 GPU compute raytracer.
+	// Shared volumetric ambient BVH, alpha-cutout masks, and D3D11 GPU compute raytracer.
 	CAmbientPolyBVH			m_AmbientBVH;
+	CTextureAlphaLibrary	m_TextureAlphaLib;
 	CGPULightBaker			m_GPUBaker;
 
 	// Flattened solid BSPs restricted to SURF_CLIPLIGHT geometry (shared by CPU & GPU sample prep).

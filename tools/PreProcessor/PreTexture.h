@@ -9,7 +9,8 @@ public:
 		m_pTextureName(NULL),
 		m_TextureFlags(0),
 		m_TextureWidth(0),
-		m_TextureHeight(0)
+		m_TextureHeight(0),
+		m_AlphaRef(0)
 	{
 	}
 
@@ -37,6 +38,9 @@ public:
 
 	// Texture flags (from the DTX file).
 	uint16			m_TextureFlags;
+
+	// Alpha test cutoff (0 = ALPHAREF_NONE / opaque, 1..256 = AlphaRef threshold).
+	uint16			m_AlphaRef;
 };
 
 #endif

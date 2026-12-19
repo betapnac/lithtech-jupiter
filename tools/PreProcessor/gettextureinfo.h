@@ -5,6 +5,8 @@
 #ifndef __GETTEXTUREINFO_H__
 #define __GETTEXTUREINFO_H__
 
+class CPreWorld;
+class CPreMainWorld;
 
 	class TLightDef
 	{
@@ -78,6 +80,10 @@
 
 					TInfo()
 					{
+						m_Width = 0;
+						m_Height = 0;
+						m_Flags = 0;
+						m_AlphaRef = 0;
 						m_pTextureName = "";
 					}
 
@@ -88,6 +94,7 @@
 
 			uint32					m_Width, m_Height;
 			uint16					m_Flags;
+			uint16					m_AlphaRef;
 			char					*m_pTextureName;
 			CMoArray<TLightDef*>	m_LightDefs;
 	};
@@ -99,6 +106,12 @@
 
 	// Find a TInfo in the list.
 	TInfo* FindTInfo(CGLinkedList<TInfo*> &theList, const char *pTextureName);
+
+	// Parse D3D AlphaRef threshold from a DTX command string (0 = none/opaque, 1..256 = cutout threshold).
+	uint16 ParseTextureAlphaRef(const char *pCommandString);
+
+	// Resolve a surface texture name (including .spr frame 0 indirection) to its project-relative .dtx path.
+	bool ResolveTextureFileName(const char *pProjectDir, const char *pTexName, char *pOutRelPath, size_t nOutRelPathSize);
 
 
 #endif  // __GETTEXTUREINFO_H__

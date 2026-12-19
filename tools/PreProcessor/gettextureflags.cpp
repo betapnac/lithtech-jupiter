@@ -31,6 +31,7 @@ uint32 ApplyTextureFlagsToWorld(CGLinkedList<TInfo*> &theList, CPreMainWorld *pM
 					Tex.m_TextureFlags = pInfo->m_Flags;
 					Tex.m_TextureWidth = pInfo->m_Width;
 					Tex.m_TextureHeight = pInfo->m_Height;
+					Tex.m_AlphaRef = pInfo->m_AlphaRef;
 					++nFlagsGotten;
 				}
 			}

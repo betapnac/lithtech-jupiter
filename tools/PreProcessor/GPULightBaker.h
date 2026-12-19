@@ -20,9 +20,26 @@ struct SGpuBVHTri
 	float v0x, v0y, v0z;
 	uint32_t skyFlag;
 	float e1x, e1y, e1z;
-	uint32_t pad1;
+	uint32_t alphaTriIdx; // 0xFFFFFFFFu = opaque, else index into alphaTris
 	float e2x, e2y, e2z;
 	uint32_t pad2;
+};
+
+struct SGpuAlphaTriInfo
+{
+	float u0, v0;
+	float du1, dv1;
+	float du2, dv2;
+	uint32_t texIdx;
+	uint32_t pad0;
+};
+
+struct SGpuAlphaTexDesc
+{
+	uint32_t width;
+	uint32_t height;
+	uint32_t dataOffset; // Offset in uint8 texels into packed uint32 pixel buffer
+	uint32_t alphaRef;   // 1..256 (opaque iff (alpha + 1e-4f) >= (float)alphaRef)
 };
 
 struct SGpuBVHNode
@@ -169,7 +186,10 @@ public:
 		const std::vector<SGpuClosestTreeNode> &closestNodes,
 		const std::vector<SGpuClosestPoly> &closestPolys,
 		const std::vector<SGpuVec4> &closestVerts,
-		std::string &outStatusMsg);
+		std::string &outStatusMsg,
+		const std::vector<SGpuAlphaTriInfo> *pAlphaTris = NULL,
+		const std::vector<SGpuAlphaTexDesc> *pAlphaTexDescs = NULL,
+		const std::vector<uint32_t> *pAlphaPixels = NULL);
 
 	void Shutdown();
 

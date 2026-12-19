@@ -873,7 +873,7 @@ void CSResolveGridSamples(uint3 DTid : SV_DispatchThreadID) {
 }
 )HLSL";
 
-	const char *g_pszGridLightsHLSL = R"HLSL(
+	const char *g_pszSceneBVHCommonHLSL = R"HLSL(
 struct BVHNode {
 	float3 bMin;
 	uint leftOrFirst;
@@ -885,11 +885,157 @@ struct BVHTri {
 	float3 v0;
 	uint skyFlag;
 	float3 e1;
-	uint pad1;
+	uint alphaTriIdx;
 	float3 e2;
 	uint pad2;
 };
 
+struct AlphaTriInfo {
+	float2 uv0;
+	float2 dUV1;
+	float2 dUV2;
+	uint texIdx;
+	uint pad0;
+};
+
+struct AlphaTexDesc {
+	uint width;
+	uint height;
+	uint dataOffset;
+	uint alphaRef;
+};
+
+StructuredBuffer<BVHNode>      g_SceneNodes    : register(t0);
+StructuredBuffer<BVHTri>       g_SceneTris     : register(t1);
+StructuredBuffer<AlphaTriInfo> g_AlphaTris     : register(t12);
+StructuredBuffer<AlphaTexDesc> g_AlphaTexDescs : register(t13);
+StructuredBuffer<uint>         g_AlphaPixels   : register(t14);
+
+float3 MakeSafeInvDir(float3 d) {
+	return float3(
+		(abs(d.x) > 1e-12f) ? (1.0f / d.x) : ((d.x >= 0.0f) ? 1e12f : -1e12f),
+		(abs(d.y) > 1e-12f) ? (1.0f / d.y) : ((d.y >= 0.0f) ? 1e12f : -1e12f),
+		(abs(d.z) > 1e-12f) ? (1.0f / d.z) : ((d.z >= 0.0f) ? 1e12f : -1e12f));
+}
+
+bool RayAABB(float3 orig, float3 invDir, float tMinW, float tMaxW, float3 bMin, float3 bMax) {
+	float3 t0 = (bMin - orig) * invDir;
+	float3 t1 = (bMax - orig) * invDir;
+	float3 tSmall = min(t0, t1);
+	float3 tBig   = max(t0, t1);
+	float tmin = max(tMinW, max(tSmall.x, max(tSmall.y, tSmall.z)));
+	float tmax = min(tMaxW, min(tBig.x, min(tBig.y, tBig.z)));
+	return tmax >= tmin;
+}
+
+bool RayAABBMin(float3 orig, float3 invDir, float tMinW, float tMaxW, float3 bMin, float3 bMax, out float outTMin) {
+	float3 t0 = (bMin - orig) * invDir;
+	float3 t1 = (bMax - orig) * invDir;
+	float3 tSmall = min(t0, t1);
+	float3 tBig   = max(t0, t1);
+	float tmin = max(tMinW, max(tSmall.x, max(tSmall.y, tSmall.z)));
+	float tmax = min(tMaxW, min(tBig.x, min(tBig.y, tBig.z)));
+	outTMin = tmin;
+	return tmax >= tmin;
+}
+
+uint ReadAlphaTexel(AlphaTexDesc tex, uint x, uint y) {
+	uint byteIdx = tex.dataOffset + y * tex.width + x;
+	uint word = g_AlphaPixels[byteIdx >> 2u];
+	return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+bool IsTriangleHitOpaque(BVHTri tri, float baryU, float baryV) {
+	if (tri.alphaTriIdx == 0xFFFFFFFFu)
+		return true;
+
+	AlphaTriInfo at = g_AlphaTris[tri.alphaTriIdx];
+	AlphaTexDesc tex = g_AlphaTexDescs[at.texIdx];
+	if (tex.width == 0u || tex.height == 0u)
+		return true;
+
+	float texU = at.uv0.x + at.dUV1.x * baryU + at.dUV2.x * baryV;
+	float texV = at.uv0.y + at.dUV1.y * baryU + at.dUV2.y * baryV;
+	if (!isfinite(texU) || !isfinite(texV))
+		return true;
+
+	float uWrap = clamp(texU - floor(texU), 0.0f, 1.0f);
+	float vWrap = clamp(texV - floor(texV), 0.0f, 1.0f);
+	float fx = uWrap * (float)tex.width - 0.5f;
+	float fy = vWrap * (float)tex.height - 0.5f;
+	int x0 = (int)floor(fx);
+	int y0 = (int)floor(fy);
+	float wx = fx - (float)x0;
+	float wy = fy - (float)y0;
+
+	uint ux0 = (x0 < 0) ? (tex.width - 1u) : min((uint)x0, tex.width - 1u);
+	uint uy0 = (y0 < 0) ? (tex.height - 1u) : min((uint)y0, tex.height - 1u);
+	uint ux1 = (ux0 + 1u < tex.width) ? (ux0 + 1u) : 0u;
+	uint uy1 = (uy0 + 1u < tex.height) ? (uy0 + 1u) : 0u;
+
+	float a00 = (float)ReadAlphaTexel(tex, ux0, uy0);
+	float a10 = (float)ReadAlphaTexel(tex, ux1, uy0);
+	float a01 = (float)ReadAlphaTexel(tex, ux0, uy1);
+	float a11 = (float)ReadAlphaTexel(tex, ux1, uy1);
+	float a0 = a00 + (a10 - a00) * wx;
+	float a1 = a01 + (a11 - a01) * wx;
+	float a = a0 + (a1 - a0) * wy;
+	return (a + 1e-4f) >= (float)tex.alphaRef;
+}
+
+bool TraceSceneAnyHit(float3 vStart, float3 vEnd) {
+	float3 seg = vEnd - vStart;
+	float lenSq = dot(seg, seg);
+	if (lenSq <= 1e-10f) return false;
+	float rayLen = sqrt(lenSq);
+	float3 dir = seg / rayLen;
+	float3 invDir = MakeSafeInvDir(dir);
+	const float tMinW = 0.001f;
+
+	uint stack[44];
+	int sp = 0;
+	stack[sp++] = 0;
+	bool bHit = false;
+
+	[loop]
+	while (sp > 0 && !bHit) {
+		uint nodeIdx = stack[--sp];
+		BVHNode node = g_SceneNodes[nodeIdx];
+		if (RayAABB(vStart, invDir, tMinW, rayLen, node.bMin, node.bMax)) {
+			if (node.triCount > 0) {
+				[loop]
+				for (uint i = 0; i < node.triCount && !bHit; ++i) {
+					BVHTri tri = g_SceneTris[node.leftOrFirst + i];
+					float3 pvec = cross(dir, tri.e2);
+					float det = dot(tri.e1, pvec);
+					if (abs(det) > 1e-10f) {
+						float invDet = 1.0f / det;
+						float3 tvec = vStart - tri.v0;
+						float u = dot(tvec, pvec) * invDet;
+						if (u >= -1e-4f && u <= 1.0001f) {
+							float3 qvec = cross(tvec, tri.e1);
+							float v = dot(dir, qvec) * invDet;
+							if (v >= -1e-4f && (u + v) <= 1.0001f) {
+								float t = dot(tri.e2, qvec) * invDet;
+								if (t >= tMinW && t <= rayLen) {
+									if (IsTriangleHitOpaque(tri, u, v))
+										bHit = true;
+								}
+							}
+						}
+					}
+				}
+			} else if (sp + 2 <= 44) {
+				stack[sp++] = node.leftOrFirst + 1;
+				stack[sp++] = node.leftOrFirst;
+			}
+		}
+	}
+	return bHit;
+}
+)HLSL";
+
+	const char *g_pszGridLightsHLSL = R"HLSL(
 struct GpuLight {
 	float3 pos;
 	float maxDistSqr;
@@ -942,80 +1088,12 @@ cbuffer CBGridParams : register(b0) {
 	uint3 g_GridPad;
 };
 
-StructuredBuffer<BVHNode>   g_SceneNodes  : register(t0);
-StructuredBuffer<BVHTri>    g_SceneTris   : register(t1);
 StructuredBuffer<GpuLight>  g_Lights      : register(t2);
 StructuredBuffer<GridBrick> g_GridBricks  : register(t8);
 StructuredBuffer<uint>      g_BrickLights : register(t9);
 StructuredBuffer<float4>    g_GridSamples : register(t11);
 
 RWStructuredBuffer<float4>  g_OutColors   : register(u0);
-
-float3 MakeSafeInvDir(float3 d) {
-	return float3(
-		(abs(d.x) > 1e-12f) ? (1.0f / d.x) : ((d.x >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.y) > 1e-12f) ? (1.0f / d.y) : ((d.y >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.z) > 1e-12f) ? (1.0f / d.z) : ((d.z >= 0.0f) ? 1e12f : -1e12f));
-}
-
-bool RayAABB(float3 orig, float3 invDir, float tMinW, float tMaxW, float3 bMin, float3 bMax) {
-	float3 t0 = (bMin - orig) * invDir;
-	float3 t1 = (bMax - orig) * invDir;
-	float3 tSmall = min(t0, t1);
-	float3 tBig   = max(t0, t1);
-	float tmin = max(tMinW, max(tSmall.x, max(tSmall.y, tSmall.z)));
-	float tmax = min(tMaxW, min(tBig.x, min(tBig.y, tBig.z)));
-	return tmax >= tmin;
-}
-
-bool TraceSceneAnyHit(float3 vStart, float3 vEnd) {
-	float3 seg = vEnd - vStart;
-	float lenSq = dot(seg, seg);
-	if (lenSq <= 1e-10f) return false;
-	float rayLen = sqrt(lenSq);
-	float3 dir = seg / rayLen;
-	float3 invDir = MakeSafeInvDir(dir);
-	const float tMinW = 0.001f;
-
-	uint stack[44];
-	int sp = 0;
-	stack[sp++] = 0;
-	bool bHit = false;
-
-	[loop]
-	while (sp > 0 && !bHit) {
-		uint nodeIdx = stack[--sp];
-		BVHNode node = g_SceneNodes[nodeIdx];
-		if (RayAABB(vStart, invDir, tMinW, rayLen, node.bMin, node.bMax)) {
-			if (node.triCount > 0) {
-				[loop]
-				for (uint i = 0; i < node.triCount && !bHit; ++i) {
-					BVHTri tri = g_SceneTris[node.leftOrFirst + i];
-					float3 pvec = cross(dir, tri.e2);
-					float det = dot(tri.e1, pvec);
-					if (abs(det) > 1e-10f) {
-						float invDet = 1.0f / det;
-						float3 tvec = vStart - tri.v0;
-						float u = dot(tvec, pvec) * invDet;
-						if (u >= -1e-4f && u <= 1.0001f) {
-							float3 qvec = cross(tvec, tri.e1);
-							float v = dot(dir, qvec) * invDet;
-							if (v >= -1e-4f && (u + v) <= 1.0001f) {
-								float t = dot(tri.e2, qvec) * invDet;
-								if (t >= tMinW && t <= rayLen)
-									bHit = true;
-							}
-						}
-					}
-				}
-			} else if (sp + 2 <= 44) {
-				stack[sp++] = node.leftOrFirst + 1;
-				stack[sp++] = node.leftOrFirst;
-			}
-		}
-	}
-	return bHit;
-}
 
 [numthreads(64, 1, 1)]
 void CSGridLights(uint3 DTid : SV_DispatchThreadID) {
@@ -1091,22 +1169,6 @@ void CSGridLights(uint3 DTid : SV_DispatchThreadID) {
 )HLSL";
 
 	const char *g_pszLightmapLightsHLSL = R"HLSL(
-struct BVHNode {
-	float3 bMin;
-	uint leftOrFirst;
-	float3 bMax;
-	uint triCount;
-};
-
-struct BVHTri {
-	float3 v0;
-	uint skyFlag;
-	float3 e1;
-	uint pad1;
-	float3 e2;
-	uint pad2;
-};
-
 struct GpuLight {
 	float3 pos;
 	float maxDistSqr;
@@ -1166,8 +1228,6 @@ cbuffer CBPolyParams : register(b0) {
 	uint g_Pad2;
 };
 
-StructuredBuffer<BVHNode>   g_SceneNodes      : register(t0);
-StructuredBuffer<BVHTri>    g_SceneTris       : register(t1);
 StructuredBuffer<GpuLight>  g_Lights          : register(t2);
 StructuredBuffer<PolyJob>   g_PolyJobs        : register(t3);
 StructuredBuffer<uint>      g_PolyLightIdx    : register(t4);
@@ -1176,72 +1236,6 @@ StructuredBuffer<float4>    g_EdgePlanes      : register(t6);
 StructuredBuffer<float4>    g_FilterSamples   : register(t7);
 
 RWStructuredBuffer<float4>  g_OutColors       : register(u0);
-
-float3 MakeSafeInvDir(float3 d) {
-	return float3(
-		(abs(d.x) > 1e-12f) ? (1.0f / d.x) : ((d.x >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.y) > 1e-12f) ? (1.0f / d.y) : ((d.y >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.z) > 1e-12f) ? (1.0f / d.z) : ((d.z >= 0.0f) ? 1e12f : -1e12f));
-}
-
-bool RayAABB(float3 orig, float3 invDir, float tMinW, float tMaxW, float3 bMin, float3 bMax) {
-	float3 t0 = (bMin - orig) * invDir;
-	float3 t1 = (bMax - orig) * invDir;
-	float3 tSmall = min(t0, t1);
-	float3 tBig   = max(t0, t1);
-	float tmin = max(tMinW, max(tSmall.x, max(tSmall.y, tSmall.z)));
-	float tmax = min(tMaxW, min(tBig.x, min(tBig.y, tBig.z)));
-	return tmax >= tmin;
-}
-
-bool TraceSceneAnyHit(float3 vStart, float3 vEnd) {
-	float3 seg = vEnd - vStart;
-	float lenSq = dot(seg, seg);
-	if (lenSq <= 1e-10f) return false;
-	float rayLen = sqrt(lenSq);
-	float3 dir = seg / rayLen;
-	float3 invDir = MakeSafeInvDir(dir);
-	const float tMinW = 0.001f;
-
-	uint stack[44];
-	int sp = 0;
-	stack[sp++] = 0;
-	bool bHit = false;
-
-	[loop]
-	while (sp > 0 && !bHit) {
-		uint nodeIdx = stack[--sp];
-		BVHNode node = g_SceneNodes[nodeIdx];
-		if (RayAABB(vStart, invDir, tMinW, rayLen, node.bMin, node.bMax)) {
-			if (node.triCount > 0) {
-				[loop]
-				for (uint i = 0; i < node.triCount && !bHit; ++i) {
-					BVHTri tri = g_SceneTris[node.leftOrFirst + i];
-					float3 pvec = cross(dir, tri.e2);
-					float det = dot(tri.e1, pvec);
-					if (abs(det) > 1e-10f) {
-						float invDet = 1.0f / det;
-						float3 tvec = vStart - tri.v0;
-						float u = dot(tvec, pvec) * invDet;
-						if (u >= -1e-4f && u <= 1.0001f) {
-							float3 qvec = cross(tvec, tri.e1);
-							float v = dot(dir, qvec) * invDet;
-							if (v >= -1e-4f && (u + v) <= 1.0001f) {
-								float t = dot(tri.e2, qvec) * invDet;
-								if (t >= tMinW && t <= rayLen)
-									bHit = true;
-							}
-						}
-					}
-				}
-			} else if (sp + 2 <= 44) {
-				stack[sp++] = node.leftOrFirst + 1;
-				stack[sp++] = node.leftOrFirst;
-			}
-		}
-	}
-	return bHit;
-}
 
 float3 MovePointIntoPolyGPU(float3 vPos, uint edgePolyStart, uint edgePolyCount) {
 	if (edgePolyCount == 0) return vPos;
@@ -1517,22 +1511,6 @@ void CSLightmapLights(uint3 DTid : SV_DispatchThreadID) {
 )HLSL";
 
 	const char *g_pszLightmapSunHLSL = R"HLSL(
-struct BVHNode {
-	float3 bMin;
-	uint leftOrFirst;
-	float3 bMax;
-	uint triCount;
-};
-
-struct BVHTri {
-	float3 v0;
-	uint skyFlag;
-	float3 e1;
-	uint pad1;
-	float3 e2;
-	uint pad2;
-};
-
 struct PolyJob {
 	float3 rowStart; uint lmWidth;
 	float3 uVec;     uint lmHeight;
@@ -1575,32 +1553,12 @@ cbuffer CBPolyParams : register(b0) {
 	uint g_Pad2;
 };
 
-StructuredBuffer<BVHNode>   g_SceneNodes    : register(t0);
-StructuredBuffer<BVHTri>    g_SceneTris     : register(t1);
 StructuredBuffer<PolyJob>   g_PolyJobs      : register(t3);
 StructuredBuffer<EdgePoly>  g_EdgePolys     : register(t5);
 StructuredBuffer<float4>    g_EdgePlanes    : register(t6);
 StructuredBuffer<float4>    g_FilterSamples : register(t7);
 
 RWStructuredBuffer<float4>  g_OutColors     : register(u0);
-
-float3 MakeSafeInvDir(float3 d) {
-	return float3(
-		(abs(d.x) > 1e-12f) ? (1.0f / d.x) : ((d.x >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.y) > 1e-12f) ? (1.0f / d.y) : ((d.y >= 0.0f) ? 1e12f : -1e12f),
-		(abs(d.z) > 1e-12f) ? (1.0f / d.z) : ((d.z >= 0.0f) ? 1e12f : -1e12f));
-}
-
-bool RayAABB(float3 orig, float3 invDir, float tMinW, float tMaxW, float3 bMin, float3 bMax, out float outTMin) {
-	float3 t0 = (bMin - orig) * invDir;
-	float3 t1 = (bMax - orig) * invDir;
-	float3 tSmall = min(t0, t1);
-	float3 tBig   = max(t0, t1);
-	float tmin = max(tMinW, max(tSmall.x, max(tSmall.y, tSmall.z)));
-	float tmax = min(tMaxW, min(tBig.x, min(tBig.y, tBig.z)));
-	outTMin = tmin;
-	return tmax >= tmin;
-}
 
 bool TraceSceneClosestSky(float3 vStart, float3 vEnd) {
 	float3 seg = vEnd - vStart;
@@ -1623,7 +1581,7 @@ bool TraceSceneClosestSky(float3 vStart, float3 vEnd) {
 			uint nodeIdx = stack[--sp];
 			BVHNode node = g_SceneNodes[nodeIdx];
 			float boxT;
-			if (RayAABB(vStart, invDir, tMinW, bestT, node.bMin, node.bMax, boxT)) {
+			if (RayAABBMin(vStart, invDir, tMinW, bestT, node.bMin, node.bMax, boxT)) {
 				if (node.triCount > 0) {
 					[loop]
 					for (uint i = 0; i < node.triCount; ++i) {
@@ -1640,9 +1598,11 @@ bool TraceSceneClosestSky(float3 vStart, float3 vEnd) {
 								if (v >= -1e-4f && (u + v) <= 1.0001f) {
 									float t = dot(tri.e2, qvec) * invDet;
 									if (t >= tMinW && (!hitAny || t < bestT - 1e-4f || (t <= bestT + 1e-4f && tri.skyFlag == 0u))) {
-										if (!hitAny || t < bestT) bestT = t;
-										hitSky = tri.skyFlag;
-										hitAny = true;
+										if (IsTriangleHitOpaque(tri, u, v)) {
+											if (!hitAny || t < bestT) bestT = t;
+											hitSky = tri.skyFlag;
+											hitAny = true;
+										}
 									}
 								}
 							}
@@ -1654,8 +1614,8 @@ bool TraceSceneClosestSky(float3 vStart, float3 vEnd) {
 					BVHNode ln = g_SceneNodes[lIdx];
 					BVHNode rn = g_SceneNodes[rIdx];
 					float tL, tR;
-					bool hL = RayAABB(vStart, invDir, tMinW, bestT, ln.bMin, ln.bMax, tL);
-					bool hR = RayAABB(vStart, invDir, tMinW, bestT, rn.bMin, rn.bMax, tR);
+					bool hL = RayAABBMin(vStart, invDir, tMinW, bestT, ln.bMin, ln.bMax, tL);
+					bool hR = RayAABBMin(vStart, invDir, tMinW, bestT, rn.bMin, rn.bMax, tR);
 					if (hL && hR) {
 						if (sp + 2 <= 44) {
 							if (tL < tR) { stack[sp++] = rIdx; stack[sp++] = lIdx; }
@@ -2001,6 +1961,9 @@ struct CGPULightBaker::Impl
 	// Static scene buffers
 	ID3D11Buffer *pSceneNodesBuf = NULL; ID3D11ShaderResourceView *pSceneNodesSRV = NULL;
 	ID3D11Buffer *pSceneTrisBuf  = NULL; ID3D11ShaderResourceView *pSceneTrisSRV  = NULL;
+	ID3D11Buffer *pAlphaTrisBuf  = NULL; ID3D11ShaderResourceView *pAlphaTrisSRV  = NULL;
+	ID3D11Buffer *pAlphaTexBuf   = NULL; ID3D11ShaderResourceView *pAlphaTexSRV   = NULL;
+	ID3D11Buffer *pAlphaPixBuf   = NULL; ID3D11ShaderResourceView *pAlphaPixSRV   = NULL;
 	ID3D11Buffer *pAmbNodesBuf   = NULL; ID3D11ShaderResourceView *pAmbNodesSRV   = NULL;
 	ID3D11Buffer *pAmbPolysBuf   = NULL; ID3D11ShaderResourceView *pAmbPolysSRV   = NULL;
 	ID3D11Buffer *pAmbVertsBuf   = NULL; ID3D11ShaderResourceView *pAmbVertsSRV   = NULL;
@@ -2206,6 +2169,9 @@ void CGPULightBaker::Shutdown()
 	SafeRelease(m_pImpl->pAmbVertsSRV);   SafeRelease(m_pImpl->pAmbVertsBuf);
 	SafeRelease(m_pImpl->pAmbPolysSRV);   SafeRelease(m_pImpl->pAmbPolysBuf);
 	SafeRelease(m_pImpl->pAmbNodesSRV);   SafeRelease(m_pImpl->pAmbNodesBuf);
+	SafeRelease(m_pImpl->pAlphaPixSRV);   SafeRelease(m_pImpl->pAlphaPixBuf);
+	SafeRelease(m_pImpl->pAlphaTexSRV);   SafeRelease(m_pImpl->pAlphaTexBuf);
+	SafeRelease(m_pImpl->pAlphaTrisSRV);  SafeRelease(m_pImpl->pAlphaTrisBuf);
 	SafeRelease(m_pImpl->pSceneTrisSRV);  SafeRelease(m_pImpl->pSceneTrisBuf);
 	SafeRelease(m_pImpl->pSceneNodesSRV); SafeRelease(m_pImpl->pSceneNodesBuf);
 
@@ -2235,7 +2201,10 @@ bool CGPULightBaker::Init(
 	const std::vector<SGpuClosestTreeNode> &closestNodes,
 	const std::vector<SGpuClosestPoly> &closestPolys,
 	const std::vector<SGpuVec4> &closestVerts,
-	std::string &outStatusMsg)
+	std::string &outStatusMsg,
+	const std::vector<SGpuAlphaTriInfo> *pAlphaTris,
+	const std::vector<SGpuAlphaTexDesc> *pAlphaTexDescs,
+	const std::vector<uint32_t> *pAlphaPixels)
 {
 	Shutdown();
 	m_sAdapterDesc.clear();
@@ -2353,11 +2322,15 @@ bool CGPULightBaker::Init(
 		return true;
 	};
 
+	const std::string sGridLightsHLSL     = std::string(g_pszSceneBVHCommonHLSL) + g_pszGridLightsHLSL;
+	const std::string sLightmapLightsHLSL = std::string(g_pszSceneBVHCommonHLSL) + g_pszLightmapLightsHLSL;
+	const std::string sLightmapSunHLSL    = std::string(g_pszSceneBVHCommonHLSL) + g_pszLightmapSunHLSL;
+
 	if (!CompileCS(g_pszGridAmbientHLSL, "GridAmbCS", "CSGridAmbient", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridAmb) ||
 		!CompileCS(g_pszGridAmbientHLSL, "GridAmbCS", "CSResolveGridSamples", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridResolve) ||
-		!CompileCS(g_pszGridLightsHLSL, "GridLightsCS", "CSGridLights", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridLights) ||
-		!CompileCS(g_pszLightmapLightsHLSL, "LMLightsCS", "CSLightmapLights", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMLights) ||
-		!CompileCS(g_pszLightmapSunHLSL, "LMSunCS", "CSLightmapSun", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMSun))
+		!CompileCS(sGridLightsHLSL.c_str(), "GridLightsCS", "CSGridLights", D3DCOMPILE_OPTIMIZATION_LEVEL1, &pImpl->pCSGridLights) ||
+		!CompileCS(sLightmapLightsHLSL.c_str(), "LMLightsCS", "CSLightmapLights", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMLights) ||
+		!CompileCS(sLightmapSunHLSL.c_str(), "LMSunCS", "CSLightmapSun", D3DCOMPILE_SKIP_OPTIMIZATION, &pImpl->pCSLMSun))
 	{
 		Shutdown();
 		return false;
@@ -2383,8 +2356,18 @@ bool CGPULightBaker::Init(
 	std::vector<SGpuBVHNode> sceneNodes;
 	BuildBinnedSAHBVH(sceneTris, sceneNodes);
 
+	const SGpuAlphaTriInfo *pAT = (pAlphaTris && !pAlphaTris->empty()) ? pAlphaTris->data() : NULL;
+	const size_t nAT = pAlphaTris ? pAlphaTris->size() : 0;
+	const SGpuAlphaTexDesc *pTD = (pAlphaTexDescs && !pAlphaTexDescs->empty()) ? pAlphaTexDescs->data() : NULL;
+	const size_t nTD = pAlphaTexDescs ? pAlphaTexDescs->size() : 0;
+	const uint32_t *pAP = (pAlphaPixels && !pAlphaPixels->empty()) ? pAlphaPixels->data() : NULL;
+	const size_t nAP = pAlphaPixels ? pAlphaPixels->size() : 0;
+
 	if (!pImpl->CreateStructuredSRV(sceneNodes.data(), sceneNodes.size(), sizeof(SGpuBVHNode), false, &pImpl->pSceneNodesBuf, &pImpl->pSceneNodesSRV) ||
 		!pImpl->CreateStructuredSRV(sceneTris.data(), sceneTris.size(), sizeof(SGpuBVHTri), false, &pImpl->pSceneTrisBuf, &pImpl->pSceneTrisSRV) ||
+		!pImpl->CreateStructuredSRV(pAT, nAT, sizeof(SGpuAlphaTriInfo), false, &pImpl->pAlphaTrisBuf, &pImpl->pAlphaTrisSRV) ||
+		!pImpl->CreateStructuredSRV(pTD, nTD, sizeof(SGpuAlphaTexDesc), false, &pImpl->pAlphaTexBuf, &pImpl->pAlphaTexSRV) ||
+		!pImpl->CreateStructuredSRV(pAP, nAP, sizeof(uint32_t), false, &pImpl->pAlphaPixBuf, &pImpl->pAlphaPixSRV) ||
 		!pImpl->CreateStructuredSRV(ambientBVH.GetNodes().data(), ambientBVH.GetNodes().size(), sizeof(SGpuBVHNode), false, &pImpl->pAmbNodesBuf, &pImpl->pAmbNodesSRV) ||
 		!pImpl->CreateStructuredSRV(ambientBVH.GetPolys().data(), ambientBVH.GetPolys().size(), sizeof(SGpuAmbientPoly), false, &pImpl->pAmbPolysBuf, &pImpl->pAmbPolysSRV) ||
 		!pImpl->CreateStructuredSRV(ambientBVH.GetVerts().data(), ambientBVH.GetVerts().size(), sizeof(SGpuVec4), false, &pImpl->pAmbVertsBuf, &pImpl->pAmbVertsSRV) ||
@@ -2406,8 +2389,8 @@ bool CGPULightBaker::Init(
 	char msgBuf[512];
 	const uint32_t vramMB = (uint32_t)(bestVRAM / (1024ull * 1024ull));
 	_snprintf_s(msgBuf, sizeof(msgBuf), _TRUNCATE,
-		"GPU LightBaker enabled: %s (%u MB VRAM, cs_5_0, %u BVH tris, %u BVH nodes)",
-		bestName, vramMB, (uint32_t)sceneTris.size(), (uint32_t)sceneNodes.size());
+		"GPU LightBaker enabled: %s (%u MB VRAM, cs_5_0, %u BVH tris, %u BVH nodes, %u alpha tris, %u alpha tex)",
+		bestName, vramMB, (uint32_t)sceneTris.size(), (uint32_t)sceneNodes.size(), (uint32_t)nAT, (uint32_t)nTD);
 	m_sAdapterDesc = bestName;
 	outStatusMsg = msgBuf;
 	m_bReady = true;
@@ -2765,7 +2748,7 @@ bool CGPULightBaker::ComputeLightGrid(
 
 	ID3D11DeviceContext *pCtx = m_pImpl->pCtx;
 
-	ID3D11ShaderResourceView *srvs[12] = {
+	ID3D11ShaderResourceView *srvs[15] = {
 		m_pImpl->pSceneNodesSRV,
 		m_pImpl->pSceneTrisSRV,
 		m_pImpl->pLightsSRV,
@@ -2777,9 +2760,12 @@ bool CGPULightBaker::ComputeLightGrid(
 		m_pImpl->pBrickSRV,
 		m_pImpl->pBrickLightSRV,
 		m_pImpl->pClosVertsSRV,
-		m_pImpl->pGridSamplesSRV
+		m_pImpl->pGridSamplesSRV,
+		m_pImpl->pAlphaTrisSRV,
+		m_pImpl->pAlphaTexSRV,
+		m_pImpl->pAlphaPixSRV
 	};
-	pCtx->CSSetShaderResources(0, 12, srvs);
+	pCtx->CSSetShaderResources(0, 15, srvs);
 	pCtx->CSSetUnorderedAccessViews(0, 1, &m_pImpl->pOutUAV, NULL);
 	pCtx->CSSetConstantBuffers(0, 1, &m_pImpl->pCBGrid);
 
@@ -2895,9 +2881,9 @@ bool CGPULightBaker::ComputeLightGrid(
 	}
 
 	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };
-	ID3D11ShaderResourceView *nullSRVs[12] = {};
+	ID3D11ShaderResourceView *nullSRVs[15] = {};
 	pCtx->CSSetUnorderedAccessViews(0, 1, nullUAV, NULL);
-	pCtx->CSSetShaderResources(0, 12, nullSRVs);
+	pCtx->CSSetShaderResources(0, 15, nullSRVs);
 	return true;
 }
 
@@ -2954,6 +2940,12 @@ bool CGPULightBaker::ComputeLightmapBatch(
 		m_pImpl->pFilterSRV
 	};
 	pCtx->CSSetShaderResources(0, 8, srvs);
+	ID3D11ShaderResourceView *alphaSrvs[3] = {
+		m_pImpl->pAlphaTrisSRV,
+		m_pImpl->pAlphaTexSRV,
+		m_pImpl->pAlphaPixSRV
+	};
+	pCtx->CSSetShaderResources(12, 3, alphaSrvs);
 	pCtx->CSSetUnorderedAccessViews(0, 1, &m_pImpl->pOutUAV, NULL);
 	pCtx->CSSetConstantBuffers(0, 1, &m_pImpl->pCBPoly);
 
@@ -3032,7 +3024,9 @@ bool CGPULightBaker::ComputeLightmapBatch(
 
 	ID3D11UnorderedAccessView *nullUAV[1] = { NULL };
 	ID3D11ShaderResourceView *nullSRVs[8] = {};
+	ID3D11ShaderResourceView *nullAlphaSRVs[3] = {};
 	pCtx->CSSetUnorderedAccessViews(0, 1, nullUAV, NULL);
 	pCtx->CSSetShaderResources(0, 8, nullSRVs);
+	pCtx->CSSetShaderResources(12, 3, nullAlphaSRVs);
 	return true;
 }

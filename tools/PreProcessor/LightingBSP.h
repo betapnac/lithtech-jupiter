@@ -19,6 +19,12 @@
 #	include "PrePoly.h"
 #endif
 
+#ifndef __TEXTURE_ALPHA_MASK_H__
+#	include "TextureAlphaMask.h"
+#endif
+
+#include <vector>
+
 //flags that can be found on a polygon that is intersected
 #define LMPOLY_SKY			0x01		//defines that the polygon is a sky portal
 
@@ -57,7 +63,9 @@ public:
 	//of those polygons. Note that it does not maintain pointers to the
 	//polygons so they can be freed afterwards. Note that it will modify
 	//the m_nIndex value of the polygons passed in.
-	bool				BuildBSP(PrePolyArray& pPolyList);
+	bool				BuildBSP(PrePolyArray& pPolyList,
+								 const std::vector<SPolyAlphaMapping>* pPolyAlphaMappings = NULL,
+								 const CTextureAlphaLibrary* pAlphaLib = NULL);
 
 	//frees the BSP associated with this object
 	void				FreeBSP();
@@ -117,6 +125,10 @@ private:
 	//the list of internal representations of polygons
 	uint32				m_nNumPolies;
 	CLightBSPPoly**		m_ppPolyList;
+
+	//optional alpha-cutout lookup for polygons using AlphaRef textures
+	const CTextureAlphaLibrary*		m_pAlphaLib;
+	std::vector<SPolyAlphaMapping>	m_AlphaPolys;
 };
 
 #endif

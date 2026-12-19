@@ -323,6 +323,7 @@ void CLightMapMaker::Term()
 	TPlaneList().swap(m_CachedPolyEdgePlanes);
 
 	m_LightingBSP.FreeBSP();
+	m_TextureAlphaLib.Clear();
 
 	m_pCurAnim = NULL;
 	m_pCurFrame = NULL;
@@ -600,10 +601,16 @@ bool CLightMapMaker::InitBSP()
 		return false;
 	}
 	ClearGridSampleCache();
+	m_TextureAlphaLib.Clear();
 
 	//we need to build up a list of every polygon that blocks light
 	PrePolyArray	PolyList;
 	PolyList.SetCacheSize(2048);
+	std::vector<SPolyAlphaMapping> polyAlphaMappings;
+	polyAlphaMappings.reserve(2048);
+	const char *pszProjectDir = (g_pGlobs) ? g_pGlobs->m_ProjectDir : "";
+	LTMatrix mIdentity;
+	mIdentity.Identity();
 
 	//run through all the world models
 	for(uint32 nCurrWorld = 0; nCurrWorld < m_pWorld->m_WorldModels.GetSize(); nCurrWorld++)
@@ -654,7 +661,8 @@ bool CLightMapMaker::InitBSP()
 				}
 
 				//this is a shadow casting light. Transform if we need to
-				if(pPoly->m_pWorld->m_bUsingTransform)
+				const bool bPolyTransformed = (pPoly->m_pWorld && pPoly->m_pWorld->m_bUsingTransform);
+				if(bPolyTransformed)
 				{
 					//transform all of the vertices of the new polygon
 					for(uint32 nCurrVert = 0; nCurrVert < pNewPoly->NumVerts(); nCurrVert++)
@@ -663,14 +671,30 @@ bool CLightMapMaker::InitBSP()
 					}					
 				}
 
+				SPolyAlphaMapping alphaMapping;
+				m_TextureAlphaLib.BuildPolyMapping(
+					pPoly,
+					pszProjectDir,
+					bPolyTransformed,
+					bPolyTransformed ? pPoly->m_pWorld->m_mInverseTransform : mIdentity,
+					alphaMapping);
+
 				//add this polygon to the list
 				PolyList.Add(pNewPoly);
+				polyAlphaMappings.push_back(alphaMapping);
 			}			
 		}
 	}
 
+	if (m_TextureAlphaLib.GetTextureCount() > 0)
+	{
+		DrawStatusText(eST_Normal, "Alpha-cutout shadow masks: %u textures (%I64u KB)",
+			m_TextureAlphaLib.GetTextureCount(),
+			(m_TextureAlphaLib.GetTotalAlphaBytes() + 1023ULL) / 1024ULL);
+	}
+
 	//now we need to create our BSP
-	bool bSuccess = m_LightingBSP.BuildBSP(PolyList);
+	bool bSuccess = m_LightingBSP.BuildBSP(PolyList, &polyAlphaMappings, &m_TextureAlphaLib);
 
 	if(!bSuccess)
 	{
@@ -701,7 +725,7 @@ bool CLightMapMaker::InitBSP()
 		SetProgressBar(0.0f);
 		if (g_pGlobs && g_pGlobs->m_bUseGPU)
 		{
-			InitGPUBaker(PolyList);
+			InitGPUBaker(PolyList, polyAlphaMappings);
 		}
 	}
 
@@ -4492,10 +4516,50 @@ void CLightMapMaker::BuildAmbientBVH()
 	m_AmbientBVH.Build(ambPolys, ambVerts);
 }
 
-void CLightMapMaker::InitGPUBaker(const PrePolyArray &polyList)
+void CLightMapMaker::InitGPUBaker(
+	const PrePolyArray &polyList,
+	const std::vector<SPolyAlphaMapping> &polyAlphaMappings)
 {
+	std::vector<SGpuAlphaTexDesc> alphaTexDescs;
+	std::vector<uint32_t> alphaPixels;
+	const std::vector<SAlphaTextureMask> &alphaMasks = m_TextureAlphaLib.GetTextures();
+	if (!alphaMasks.empty())
+	{
+		uint64_t totalAlphaBytes = 0;
+		alphaTexDescs.resize(alphaMasks.size());
+		for (size_t ti = 0; ti < alphaMasks.size(); ++ti)
+		{
+			if (totalAlphaBytes + alphaMasks[ti].m_aAlpha.size() > 0xFFFFFFFFULL)
+			{
+				alphaTexDescs.clear();
+				totalAlphaBytes = 0;
+				break;
+			}
+			alphaTexDescs[ti].width = alphaMasks[ti].m_nWidth;
+			alphaTexDescs[ti].height = alphaMasks[ti].m_nHeight;
+			alphaTexDescs[ti].dataOffset = (uint32_t)totalAlphaBytes;
+			alphaTexDescs[ti].alphaRef = alphaMasks[ti].m_nAlphaRef;
+			totalAlphaBytes += (uint64_t)alphaMasks[ti].m_aAlpha.size();
+		}
+		if (!alphaTexDescs.empty() && totalAlphaBytes > 0)
+		{
+			alphaPixels.assign((size_t)((totalAlphaBytes + 3ULL) / 4ULL), 0u);
+			for (size_t ti = 0; ti < alphaMasks.size(); ++ti)
+			{
+				const uint32_t baseOff = alphaTexDescs[ti].dataOffset;
+				const std::vector<uint8_t> &pix = alphaMasks[ti].m_aAlpha;
+				for (size_t p = 0; p < pix.size(); ++p)
+				{
+					const size_t byteIdx = (size_t)baseOff + p;
+					alphaPixels[byteIdx >> 2u] |= ((uint32_t)pix[p]) << ((byteIdx & 3u) * 8u);
+				}
+			}
+		}
+	}
+
 	std::vector<SGpuBVHTri> sceneTris;
 	sceneTris.reserve(polyList.GetSize() * 2);
+	std::vector<SGpuAlphaTriInfo> alphaTris;
 
 	for (uint32 i = 0; i < polyList.GetSize(); ++i)
 	{
@@ -4503,8 +4567,18 @@ void CLightMapMaker::InitGPUBaker(const PrePolyArray &polyList)
 		if (!pPoly || pPoly->NumVerts() < 3)
 			continue;
 
+		const bool bHasAlpha =
+			(i < polyAlphaMappings.size()) &&
+			(polyAlphaMappings[i].m_nTexIdx != 0xFFFFFFFFu) &&
+			(polyAlphaMappings[i].m_nTexIdx < alphaTexDescs.size());
+		const SPolyAlphaMapping *pAlphaMap = bHasAlpha ? &polyAlphaMappings[i] : NULL;
+
 		const uint32 skyFlag = (pPoly->GetSurfaceFlags() & SURF_SKY) ? 1u : 0u;
 		const LTVector &v0 = pPoly->Pt(0);
+		float u0 = 0.0f, v0uv = 0.0f;
+		if (pAlphaMap)
+			pAlphaMap->EvalUV(v0, u0, v0uv);
+
 		for (uint32 k = 2; k < pPoly->NumVerts(); ++k)
 		{
 			const LTVector &v1 = pPoly->Pt(k - 1);
@@ -4513,9 +4587,30 @@ void CLightMapMaker::InitGPUBaker(const PrePolyArray &polyList)
 			tri.v0x = v0.x; tri.v0y = v0.y; tri.v0z = v0.z;
 			tri.skyFlag = skyFlag;
 			tri.e1x = v1.x - v0.x; tri.e1y = v1.y - v0.y; tri.e1z = v1.z - v0.z;
-			tri.pad1 = 0;
+			tri.alphaTriIdx = 0xFFFFFFFFu;
 			tri.e2x = v2.x - v0.x; tri.e2y = v2.y - v0.y; tri.e2z = v2.z - v0.z;
 			tri.pad2 = 0;
+
+			if (pAlphaMap)
+			{
+				float u1 = 0.0f, v1uv = 0.0f, u2 = 0.0f, v2uv = 0.0f;
+				pAlphaMap->EvalUV(v1, u1, v1uv);
+				pAlphaMap->EvalUV(v2, u2, v2uv);
+
+				SGpuAlphaTriInfo at;
+				at.u0 = u0;
+				at.v0 = v0uv;
+				at.du1 = u1 - u0;
+				at.dv1 = v1uv - v0uv;
+				at.du2 = u2 - u0;
+				at.dv2 = v2uv - v0uv;
+				at.texIdx = pAlphaMap->m_nTexIdx;
+				at.pad0 = 0;
+
+				tri.alphaTriIdx = (uint32_t)alphaTris.size();
+				alphaTris.push_back(at);
+			}
+
 			sceneTris.push_back(tri);
 		}
 	}
@@ -4605,7 +4700,11 @@ void CLightMapMaker::InitGPUBaker(const PrePolyArray &polyList)
 	}
 
 	std::string statusMsg;
-	if (m_GPUBaker.Init(sceneTris, m_AmbientBVH, closestMin, closestMax, closestNodes, closestPolys, closestVerts, statusMsg))
+	if (m_GPUBaker.Init(
+		sceneTris, m_AmbientBVH, closestMin, closestMax, closestNodes, closestPolys, closestVerts, statusMsg,
+		alphaTris.empty() ? NULL : &alphaTris,
+		alphaTexDescs.empty() ? NULL : &alphaTexDescs,
+		alphaPixels.empty() ? NULL : &alphaPixels))
 	{
 		if (!m_GPUBaker.UploadSolidBSP(m_aLightSolidWorlds, m_aLightSolidNodes))
 			DrawStatusText(eST_Warning, "GPU solid BSP upload failed (%s); sample prep will use CPU", m_GPUBaker.GetLastError().c_str());

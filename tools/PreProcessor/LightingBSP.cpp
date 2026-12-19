@@ -53,6 +53,9 @@ public:
 	//the flags for this polygon
 	uint16				m_nFlags;
 
+	//optional index into CLightingBSP::m_AlphaPolys (0xFFFFFFFFu = opaque)
+	uint32				m_nAlphaIdx;
+
 	//the edge list. This must come last since polygons are
 	//created through overallocation of memory
 	CLightBSPPolyEdge	m_Edges[1];
@@ -128,7 +131,7 @@ public:
 //-----------------------------------
 // Polygon allocators
 //-----------------------------------
-static inline CLightBSPPoly* AllocateBSPPoly(CPrePoly* pPoly)
+static inline CLightBSPPoly* AllocateBSPPoly(CPrePoly* pPoly, uint32 nAlphaIdx)
 {
 	//find out how many edges we need
 	uint32 nNumEdges = pPoly->NumVerts();
@@ -157,6 +160,8 @@ static inline CLightBSPPoly* AllocateBSPPoly(CPrePoly* pPoly)
 
 	if(pPoly->GetSurfaceFlags() & SURF_SKY)
 		pRV->m_nFlags |= LMPOLY_SKY;
+
+	pRV->m_nAlphaIdx = nAlphaIdx;
 
 	//set up the edge information
 	pRV->m_nNumEdges = nNumEdges;
@@ -379,7 +384,8 @@ uint32 CLightBSPNode::NumNodes() const
 CLightingBSP::CLightingBSP() :
 	m_pHead(NULL),
 	m_nNumPolies(0),
-	m_ppPolyList(NULL)
+	m_ppPolyList(NULL),
+	m_pAlphaLib(NULL)
 {
 }
 
@@ -407,6 +413,8 @@ void CLightingBSP::FreeBSP()
 		m_ppPolyList = NULL;
 	}
 	m_nNumPolies = 0;
+	m_pAlphaLib = NULL;
+	std::vector<SPolyAlphaMapping>().swap(m_AlphaPolys);
 }
 
 //---------------------------------------------------------------------------------------------
@@ -700,7 +708,10 @@ static bool RecursivelyBuildBSP(CLightBSPNode** ppNode, PrePolyArray& PolyList, 
 //of those polygons. Note that it maintains pointers to the polygons
 //passed in, so they cannot be deleted unless this lighting bsp is
 //freed first
-bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
+bool CLightingBSP::BuildBSP(
+	PrePolyArray& PolyList,
+	const std::vector<SPolyAlphaMapping>* pPolyAlphaMappings,
+	const CTextureAlphaLibrary* pAlphaLib)
 {
 	//free any old BSP
 	FreeBSP();
@@ -711,11 +722,15 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 		return false;
 	}
 
+	m_pAlphaLib = pAlphaLib;
+	const bool bHasAlphaMap = (pAlphaLib != NULL) && (pPolyAlphaMappings != NULL) && (pPolyAlphaMappings->size() == PolyList.GetSize());
+
 	//first create our list to hold our internal polygons
 	m_ppPolyList = new CLightBSPPoly* [PolyList.GetSize()];
 
 	if(m_ppPolyList == NULL)
 	{
+		m_pAlphaLib = NULL;
 		return false;
 	}
 
@@ -729,8 +744,15 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 		PolyList[nCurrPoly]->FlushCenter();
 		PolyList[nCurrPoly]->m_Index = nCurrPoly;
 
+		uint32 nAlphaIdx = 0xFFFFFFFFu;
+		if(bHasAlphaMap && (*pPolyAlphaMappings)[nCurrPoly].m_nTexIdx != 0xFFFFFFFFu)
+		{
+			nAlphaIdx = (uint32)m_AlphaPolys.size();
+			m_AlphaPolys.push_back((*pPolyAlphaMappings)[nCurrPoly]);
+		}
+
 		//create our polygon
-		m_ppPolyList[nCurrPoly] = AllocateBSPPoly(PolyList[nCurrPoly]);
+		m_ppPolyList[nCurrPoly] = AllocateBSPPoly(PolyList[nCurrPoly], nAlphaIdx);
 		if(!m_ppPolyList[nCurrPoly])
 		{
 			FreeBSP();
@@ -754,7 +776,11 @@ bool CLightingBSP::BuildBSP(PrePolyArray& PolyList)
 
 //determines if the point is intersecting any of the polygons in the specified node. If
 //it is, it returns the pointer to the intersected polygon
-static inline CLightBSPPoly* CheckHitNode(CLightBSPNode* pNode, const PVector& vPt)
+static inline CLightBSPPoly* CheckHitNode(
+	CLightBSPNode* pNode,
+	const PVector& vPt,
+	const CTextureAlphaLibrary* pAlphaLib,
+	const std::vector<SPolyAlphaMapping>& alphaPolys)
 {
 	//sanity check
 	ASSERT(pNode);
@@ -781,21 +807,32 @@ static inline CLightBSPPoly* CheckHitNode(CLightBSPNode* pNode, const PVector& v
 		}
 
 		//now we actually need to do the full polygon level test
-		for(uint32 nCurrEdge = 0; nCurrEdge < pPoly->m_nNumEdges; nCurrEdge++)
+		uint32 nCurrEdge;
+		for(nCurrEdge = 0; nCurrEdge < pPoly->m_nNumEdges; nCurrEdge++)
 		{
 			if(pPoly->m_Edges[nCurrEdge].m_vNormal.Dot(vPt) - pPoly->m_Edges[nCurrEdge].m_fDist > POLY_EDGE_EPSILON)
 			{
 				//we are on the outside
 				
-				//break with nCurrVert being set to 0 to indicate that no hit occurred
+				//break with nCurrEdge being set to 0 to indicate that no hit occurred
 				nCurrEdge = 0;
 				break;
 			}
 		}
 
-		//if nCurrVert is 0, that is the flag that it was outside
+		//if nCurrEdge is 0, that is the flag that it was outside
 		if(nCurrEdge > 0)
 		{
+			if(pPoly->m_nAlphaIdx != 0xFFFFFFFFu && pAlphaLib && pPoly->m_nAlphaIdx < alphaPolys.size())
+			{
+				const SPolyAlphaMapping& map = alphaPolys[pPoly->m_nAlphaIdx];
+				float fTexU = 0.0f, fTexV = 0.0f;
+				map.EvalUV(vPt, fTexU, fTexV);
+				if(!pAlphaLib->SampleOpaque(map.m_nTexIdx, fTexU, fTexV))
+				{
+					continue;
+				}
+			}
 			return pNode->m_pPolyList[nCurrPoly];
 		}
 	}
@@ -890,7 +927,7 @@ bool CLightingBSP::IntersectSegment(const PVector& vSegStart, const PVector& vSe
 
 			//the stack is not empty, we need to test against the specified node,
 			//and then check behind it if no hit occurred
-			if(pHitPoly = CheckHitNode(pStack[nStackOff].m_pTest, vEnd))
+			if(pHitPoly = CheckHitNode(pStack[nStackOff].m_pTest, vEnd, m_pAlphaLib, m_AlphaPolys))
 			{
 				if(pInfo)
 				{
