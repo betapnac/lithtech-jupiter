@@ -330,3 +330,50 @@ void OpenLogFolderInExplorer(HWND hWnd, const CString& sPreferredDir, const CStr
 
 	ShellExecuteA(hWnd, "explore", sTarget, NULL, NULL, SW_SHOWNORMAL);
 }
+
+bool LaunchDatViewer(HWND hWnd, const CString& sDatPath, const CString& sProjectDir)
+{
+	if (sDatPath.IsEmpty() || GetFileAttributesA(sDatPath) == INVALID_FILE_ATTRIBUTES)
+	{
+		MessageBoxA(hWnd, "Compiled .dat file not found yet.", "Preview .dat", MB_OK | MB_ICONWARNING);
+		return false;
+	}
+
+	CString sExeDir = GetWinpackerExeDirectory();
+	CString sViewerExe = JoinPathStrings(sExeDir, "DatViewer.exe");
+	if (GetFileAttributesA(sViewerExe) == INVALID_FILE_ATTRIBUTES)
+	{
+		CString sMsg;
+		sMsg.Format("DatViewer.exe was not found in:\r\n%s", (const char*)sExeDir);
+		MessageBoxA(hWnd, sMsg, "Preview .dat", MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	CString sCmd;
+	sCmd.Format("\"%s\" \"%s\"", (const char*)sViewerExe, (const char*)sDatPath);
+	if (!sProjectDir.IsEmpty() && GetFileAttributesA(sProjectDir) != INVALID_FILE_ATTRIBUTES)
+	{
+		CString sProjArg;
+		sProjArg.Format(" -proj \"%s\"", (const char*)sProjectDir);
+		sCmd += sProjArg;
+	}
+
+	STARTUPINFOA si;
+	ZeroMemory(&si, sizeof(si));
+	si.cb = sizeof(si);
+	PROCESS_INFORMATION pi;
+	ZeroMemory(&pi, sizeof(pi));
+
+	std::vector<char> cmdBuf((size_t)sCmd.GetLength() + 1u, 0);
+	memcpy(&cmdBuf[0], (const char*)sCmd, (size_t)sCmd.GetLength());
+
+	if (!CreateProcessA(sViewerExe, &cmdBuf[0], NULL, NULL, FALSE, 0, NULL, sExeDir, &si, &pi))
+	{
+		MessageBoxA(hWnd, "Failed to launch DatViewer.exe.", "Preview .dat", MB_OK | MB_ICONERROR);
+		return false;
+	}
+
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return true;
+}

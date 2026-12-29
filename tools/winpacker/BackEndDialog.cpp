@@ -109,6 +109,7 @@ BEGIN_MESSAGE_MAP(CBackEndDialog, CDialog)
 	ON_CBN_SELCHANGE(IDC_COMBO_THREAD_PRIORITY, OnThreadPriorityChanged)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE_LOG, OnSaveLog)
 	ON_BN_CLICKED(IDC_BUTTON_OPEN_LOGS, OnOpenLogs)
+	ON_BN_CLICKED(IDC_BUTTON_PREVIEW_DAT, OnPreviewDat)
 	ON_CBN_SELCHANGE(IDC_COMBO_MESSAGE_FILTER, OnChangeMessageFilter)
 	ON_WM_SIZE()
 	ON_MESSAGE(USER_COMMAND_ADD_MESSAGE, OnAddMessage)
@@ -232,6 +233,8 @@ BOOL CBackEndDialog::OnInitDialog()
 	//set up the save button to be invisible and have the disk icon
 	((CButton*)(GetDlgItem(IDC_BUTTON_SAVE_LOG)))->SetIcon(m_hSaveIcon);
 	((CButton*)GetDlgItem(IDC_BUTTON_SAVE_LOG))->ModifyStyle(WS_VISIBLE, 0);
+	if(GetDlgItem(IDC_BUTTON_PREVIEW_DAT))
+		((CButton*)GetDlgItem(IDC_BUTTON_PREVIEW_DAT))->ModifyStyle(WS_VISIBLE, 0);
 
 	((CButton*)(GetDlgItem(IDC_BUTTON_MESSAGE_OPTIONS)))->SetIcon(m_hOptionsIcon);
 
@@ -265,6 +268,8 @@ BOOL CBackEndDialog::OnInitDialog()
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_SAVE_LOG), IDS_TOOLTIP_SAVE_LOG);
 	if(GetDlgItem(IDC_BUTTON_OPEN_LOGS))
 		m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_OPEN_LOGS), IDS_TOOLTIP_OPEN_LOGS);
+	if(GetDlgItem(IDC_BUTTON_PREVIEW_DAT))
+		m_ToolTip.AddWindowTool(GetDlgItem(IDC_BUTTON_PREVIEW_DAT), IDS_TOOLTIP_PREVIEW_DAT);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_COMBO_THREAD_PRIORITY), IDS_TOOLTIP_THREAD_PRIORITY);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_COMBO_MESSAGE_FILTER), IDS_TOOLTIP_MESSAGE_FILTER);
 	m_ToolTip.AddWindowTool(GetDlgItem(IDC_PROGRESS_TASK), IDS_TOOLTIP_TASK_PROGRESS);
@@ -301,6 +306,12 @@ void CBackEndDialog::OnTimer(UINT nIDEvent)
 			//save the log
 			((CButton*)GetDlgItem(IDOK))->ModifyStyle(0, WS_VISIBLE);
 			((CButton*)GetDlgItem(IDC_BUTTON_SAVE_LOG))->ModifyStyle(0, WS_VISIBLE);
+			if(GetDlgItem(IDC_BUTTON_PREVIEW_DAT) && m_pPropList)
+			{
+				const char* pszOut = m_pPropList->GetString("OutFile", "");
+				if(pszOut && pszOut[0] && GetFileAttributesA(pszOut) != INVALID_FILE_ATTRIBUTES)
+					GetDlgItem(IDC_BUTTON_PREVIEW_DAT)->ShowWindow(SW_SHOW);
+			}
 			Invalidate();
 
 			//update the title bar to reflect the status
@@ -452,6 +463,15 @@ void CBackEndDialog::OnCancel()
 void CBackEndDialog::OnOpenLogs()
 {
 	OpenLogFolderInExplorer(GetSafeHwnd(), m_sLogDir, m_sLogRootDir);
+}
+
+void CBackEndDialog::OnPreviewDat()
+{
+	if(!m_pPropList)
+		return;
+	CString sOutFile = m_pPropList->GetString("OutFile", "");
+	CString sProjectPath = m_pPropList->GetString("ProjectPath", "");
+	LaunchDatViewer(GetSafeHwnd(), sOutFile, sProjectPath);
 }
 
 void CBackEndDialog::OnSaveLog() 

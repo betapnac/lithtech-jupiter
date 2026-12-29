@@ -1,0 +1,104 @@
+#include <windows.h>
+#include "Resource.h"
+
+IDR_MAIN_MENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Open .dat...\tCtrl+O",           ID_FILE_OPEN_DAT
+        MENUITEM "Set &Project Folder...",          ID_FILE_SET_PROJECT
+        MENUITEM "&Reload Map\tR / F5",             ID_FILE_RELOAD
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit",                           ID_FILE_EXIT
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "Textured + &Lightmap\t1",         ID_VIEW_TEXTURED_LM
+        MENUITEM "Lightmap &Only\t2",               ID_VIEW_LIGHTMAP_ONLY
+        MENUITEM "Textured &Unlit\t3",              ID_VIEW_UNLIT
+        MENUITEM SEPARATOR
+        MENUITEM "&Wireframe\tF3",                  ID_VIEW_WIREFRAME
+        MENUITEM "&Skybox\tF2",                     ID_VIEW_SKYBOX
+        MENUITEM "World&Models\tF4",                ID_VIEW_WORLDMODELS
+        MENUITEM "Show &Hidden WorldModels\tF9",    ID_VIEW_HIDDEN_WM
+        MENUITEM "&PolyGrids (Water)\tP",           ID_VIEW_POLYGRIDS
+        MENUITEM "&Fog\tF6",                        ID_VIEW_FOG
+        MENUITEM "&Alpha Test (AlphaRef)\tF7",      ID_VIEW_ALPHATEST
+        MENUITEM "&Backface Culling\tF8",           ID_VIEW_CULL
+        MENUITEM "Lightmap &Saturate (2x)\tF10",    ID_VIEW_SATURATE2X
+        MENUITEM SEPARATOR
+        MENUITEM "Show &HUD Info\tF1",              ID_VIEW_HUD
+        MENUITEM "Full&screen\tF11 / Alt+Enter",    ID_VIEW_FULLSCREEN
+    END
+    POPUP "&Camera"
+    BEGIN
+        MENUITEM "&Next Spawn / Camera\tTab",       ID_CAM_NEXT_VIEW
+        MENUITEM "&Prev Spawn / Camera\t[",         ID_CAM_PREV_VIEW
+        MENUITEM "Toggle &Mouse Look\tSpace",       ID_CAM_TOGGLE_MOUSELOOK
+        MENUITEM "&Reset Fly Speed",                ID_CAM_RESET_SPEED
+        MENUITEM SEPARATOR
+        POPUP "Field of &View (FOV)"
+        BEGIN
+            MENUITEM "&60 deg (Narrow)",            ID_FOV_60
+            MENUITEM "&75 deg (Default)",           ID_FOV_75
+            MENUITEM "&90 deg (Wide)",              ID_FOV_90
+            MENUITEM "10&5 deg (Ultra Wide)",       ID_FOV_105
+            MENUITEM SEPARATOR
+            MENUITEM "&Decrease (-5 deg)\t,",       ID_FOV_DEC
+            MENUITEM "&Increase (+5 deg)\t.",       ID_FOV_INC
+            MENUITEM "&Reset (75 deg)\t0",          ID_FOV_RESET
+            MENUITEM SEPARATOR
+            MENUITEM "&Custom FOV...",              ID_FOV_CUSTOM
+        END
+    END
+    POPUP "&Tools"
+    BEGIN
+        MENUITEM "&Bake Water EnvMap (.dtx)...\tB",           ID_TOOLS_BAKE_ENVMAP
+        MENUITEM "Bake &All Water EnvMaps (2D .dtx)",          ID_TOOLS_BAKE_ALL_ENVMAPS
+        MENUITEM "Bake All Water EnvMaps (&CubeMap .dtx)",     ID_TOOLS_BAKE_ALL_CUBEMAPS
+        MENUITEM SEPARATOR
+        MENUITEM "Bake All (2D) && &Patch .dat",               ID_TOOLS_BAKE_PATCH_ALL_2D
+        MENUITEM "Bake All (CubeMap) && Patch .&dat",          ID_TOOLS_BAKE_PATCH_ALL_CUBE
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&Controls...",                    ID_HELP_CONTROLS
+    END
+END
+
+IDD_FOV_DIALOG DIALOGEX 0, 0, 224, 86
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Field of View (FOV)"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "Camera FOV (30 - 120 deg):", -1, 10, 10, 130, 10
+    EDITTEXT        IDC_FOV_EDIT, 162, 8, 52, 14, ES_AUTOHSCROLL
+    CONTROL         "", IDC_FOV_SLIDER, "msctls_trackbar32", TBS_AUTOTICKS | WS_TABSTOP, 8, 28, 208, 22
+    DEFPUSHBUTTON   "OK", IDOK, 108, 62, 50, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 164, 62, 50, 16
+END
+
+IDD_BAKE_ENVMAP_DIALOG DIALOGEX 0, 0, 356, 214
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Bake Water EnvMap (DXT1 .dtx)"
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "PolyGrid / Source:", -1, 10, 12, 74, 10
+    COMBOBOX        IDC_BAKE_GRID_COMBO, 88, 9, 258, 90, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "EnvMap Format:", -1, 10, 32, 74, 10
+    COMBOBOX        IDC_BAKE_FORMAT_COMBO, 88, 29, 258, 70, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Resolution (DXT1):", -1, 10, 52, 74, 10
+    COMBOBOX        IDC_BAKE_SIZE_COMBO, 88, 49, 150, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "DEdit EnvMapName:", -1, 10, 72, 74, 10
+    EDITTEXT        IDC_BAKE_REL_EDIT, 88, 70, 206, 14, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON      "Copy", IDC_BAKE_COPY_REL, 298, 69, 48, 16
+    LTEXT           "Output .dtx Path:", -1, 10, 92, 74, 10
+    EDITTEXT        IDC_BAKE_OUT_EDIT, 88, 90, 206, 14, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_BAKE_BROWSE, 298, 89, 48, 16
+    AUTOCHECKBOX    "Apply live preview on this PolyGrid in DatViewer", IDC_BAKE_PREVIEW_CHK, 88, 112, 250, 12
+    AUTOCHECKBOX    "Copy DEdit EnvMapName to clipboard after baking", IDC_BAKE_CLIPBOARD_CHK, 88, 127, 250, 12
+    AUTOCHECKBOX    "Write EnvMapName directly into .dat (auto backup .dat.bak)", IDC_BAKE_PATCH_DAT_CHK, 88, 142, 256, 12
+    LTEXT           "Ready.", IDC_BAKE_STATUS, 10, 160, 336, 26
+    DEFPUSHBUTTON   "Bake .dtx", IDOK, 232, 190, 56, 16
+    PUSHBUTTON      "Close", IDCANCEL, 294, 190, 52, 16
+END

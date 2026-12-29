@@ -188,6 +188,7 @@ protected:
 	afx_msg void OnThreadPriorityChanged();
 	afx_msg void OnSaveLog();
 	afx_msg void OnOpenLogs();
+	afx_msg void OnPreviewDat();
 	afx_msg void OnChangeMessageFilter();
 	afx_msg void OnSize(UINT nType, int cx, int cy);
 	afx_msg LRESULT OnAddMessage(WPARAM, LPARAM);

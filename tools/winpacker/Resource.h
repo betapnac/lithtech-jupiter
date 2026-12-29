@@ -36,6 +36,7 @@
 #define IDS_TOOLTIP_MSGOPT_PREFIX       128
 #define IDS_TOOLTIP_BATCH_QUEUE         129
 #define IDS_TOOLTIP_OPEN_LOGS           130
+#define IDS_TOOLTIP_PREVIEW_DAT         131
 #define IDD_BACKEND_DIALOG              129
 #define IDI_LOADICON                    132
 #define IDI_SAVEICON                    133
@@ -100,6 +101,7 @@
 #define IDC_BUTTON_BATCH_START          1054
 #define IDC_BUTTON_OPEN_LOGS            1055
 #define IDC_BUTTON_BATCH_OPENLOGS       1056
+#define IDC_BUTTON_PREVIEW_DAT          1057
 
 // Next default values for new objects
 // 
@@ -107,7 +109,7 @@
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NEXT_RESOURCE_VALUE        138
 #define _APS_NEXT_COMMAND_VALUE         32771
-#define _APS_NEXT_CONTROL_VALUE         1057
+#define _APS_NEXT_CONTROL_VALUE         1058
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

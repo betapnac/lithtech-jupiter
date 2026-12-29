@@ -119,6 +119,7 @@ BEGIN_MESSAGE_MAP(CBatchQueueDlg, CDialog)
 	ON_BN_CLICKED(IDC_BUTTON_BATCH_ABORT, OnButtonAbort)
 	ON_BN_CLICKED(IDC_BUTTON_BATCH_START, OnButtonStart)
 	ON_NOTIFY(LVN_ITEMCHANGED, IDC_LIST_BATCH_QUEUE, OnItemChangedList)
+	ON_NOTIFY(NM_DBLCLK, IDC_LIST_BATCH_QUEUE, OnDblClkList)
 END_MESSAGE_MAP()
 
 BOOL CBatchQueueDlg::OnInitDialog()
@@ -1034,6 +1035,24 @@ void CBatchQueueDlg::OnItemChangedList(NMHDR* pNMHDR, LRESULT* pResult)
 {
 	UpdateButtonStates();
 	*pResult = 0;
+}
+
+void CBatchQueueDlg::OnDblClkList(NMHDR* pNMHDR, LRESULT* pResult)
+{
+	*pResult = 0;
+	NMITEMACTIVATE* pAct = reinterpret_cast<NMITEMACTIVATE*>(pNMHDR);
+	if(!pAct || pAct->iItem < 0 || pAct->iItem >= (int)m_aItems.size())
+		return;
+
+	const SBatchQueueItem& item = m_aItems[pAct->iItem];
+	if(item.sOutputPath.IsEmpty() || GetFileAttributesA(item.sOutputPath) == INVALID_FILE_ATTRIBUTES)
+		return;
+
+	CPropertyMgr PropMgr;
+	m_pIPacker->RequestUserOptions(&PropMgr);
+	LoadPackerUserDefaults(PropMgr, m_sBatchSettings);
+	CString sProjectDir = PropMgr.GetPropList().GetString("ProjectPath", "");
+	LaunchDatViewer(GetSafeHwnd(), item.sOutputPath, sProjectDir);
 }
 
 bool CBatchQueueDlg::WriteTempOptionsFile()

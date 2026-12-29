@@ -315,3 +315,52 @@ target_link_libraries(DEdit
 set_target_properties(DEdit PROPERTIES
 	COMPILE_DEFINITIONS "WIN32;_WINDOWS;BDEFS_MFC;BDEFS_SIM;DALLOC_SIM;DIRECTEDITOR_BUILD;PRE_FLOAT;MODEL_SUPPORT_ABC"
 	LINK_FLAGS "/NODEFAULTLIB:LIBC /SAFESEH:NO")
+
+# ---------------------------------------------------------------------------
+# 5. DatViewer.exe (Standalone D3D9 .DAT v85 Map Previewer)
+# ---------------------------------------------------------------------------
+add_executable(DatViewer WIN32
+	"${LT_ROOT}/tools/DatViewer/main.cpp"
+	"${LT_ROOT}/tools/DatViewer/DatLoader.cpp"
+	"${LT_ROOT}/tools/DatViewer/TexCache.cpp"
+	"${LT_ROOT}/tools/DatViewer/DatRenderer.cpp"
+	"${LT_ROOT}/tools/DatViewer/DatViewer.rc"
+	"${LT_ROOT}/tools/shared/engine/bdefs.cpp"
+	"${LT_ROOT}/tools/shared/engine/conparse.cpp"
+	"${LT_ROOT}/tools/shared/engine/dtxmgr.cpp"
+	"${LT_ROOT}/tools/shared/engine/genltstream.cpp"
+	"${LT_ROOT}/tools/shared/engine/geomroutines.cpp"
+	"${LT_ROOT}/tools/shared/engine/lightmap_compress.cpp"
+	"${LT_ROOT}/tools/shared/engine/load_pcx.cpp"
+	"${LT_ROOT}/tools/shared/engine/pixelformat.cpp"
+	"${LT_ROOT}/tools/shared/engine/simple_dalloc.cpp"
+	"${LT_ROOT}/tools/shared/engine/streamsim.cpp"
+	"${LT_ROOT}/tools/shared/world/SpriteFile.cpp"
+	"${LT_ROOT}/tools/shared/world/s3tc_compress.cpp"
+	"${LT_ROOT}/sdk/inc/LTEulerAngles.cpp"
+	"${LT_ROOT}/sdk/inc/ltquatbase.cpp")
+target_include_directories(DatViewer PRIVATE
+	"${LT_ROOT}/tools/DatViewer"
+	"${LT_ROOT}/tools/shared/engine"
+	"${LT_ROOT}/tools/shared/world"
+	"${LT_ROOT}/sdk/inc"
+	"${LT_ROOT}/libs/lith"
+	"${LT_ROOT}/libs/stdlith"
+	"${LT_ROOT}/libs/rezmgr"
+	"${DX7_INC_DIR}")
+target_link_libraries(DatViewer
+	Lib_Lith
+	Lib_StdLith
+	Lib_RezMgr
+	"${LT_ROOT}/libs/dtxmgr/s3tc.lib"
+	"${LT_ROOT}/sdk/lib/TdGuard.lib"
+	d3d9
+	winmm
+	comdlg32
+	comctl32
+	shell32
+	ole32
+	legacy_stdio_definitions)
+set_target_properties(DatViewer PROPERTIES
+	COMPILE_DEFINITIONS "WIN32;_WINDOWS;BDEFS_WINDOWS_H;BDEFS_SIM"
+	LINK_FLAGS "/NODEFAULTLIB:LIBC /SAFESEH:NO /LARGEADDRESSAWARE")

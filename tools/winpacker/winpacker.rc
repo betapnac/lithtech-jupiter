@@ -130,6 +130,7 @@ BEGIN
                     WS_VSCROLL | WS_TABSTOP
     PUSHBUTTON      "Save Log",IDC_BUTTON_SAVE_LOG,127,200,18,16,BS_ICON
     PUSHBUTTON      "Open Logs...",IDC_BUTTON_OPEN_LOGS,150,200,62,16
+    PUSHBUTTON      "Preview .dat",IDC_BUTTON_PREVIEW_DAT,218,200,74,16
     DEFPUSHBUTTON   "Close",IDOK,302,200,82,16
     CONTROL         "",IDC_RICHEDIT_MESSAGES,"RICHEDIT",ES_MULTILINE | 
                     ES_AUTOVSCROLL | ES_READONLY | WS_BORDER | WS_VSCROLL | 
@@ -405,6 +406,7 @@ BEGIN
                             "A prefix that will be placed in front of all messages of this type"
     IDS_TOOLTIP_BATCH_QUEUE "Open Batch Queue Manager to compile multiple files"
     IDS_TOOLTIP_OPEN_LOGS   "Opens the map compile log folder in Explorer"
+    IDS_TOOLTIP_PREVIEW_DAT "Opens the compiled .dat map in DatViewer.exe"
 END
 
 #endif    // English (U.S.) resources

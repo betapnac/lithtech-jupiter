@@ -94,6 +94,7 @@ protected:
 	afx_msg void OnButtonAbort();
 	afx_msg void OnButtonStart();
 	afx_msg void OnItemChangedList(NMHDR* pNMHDR, LRESULT* pResult);
+	afx_msg void OnDblClkList(NMHDR* pNMHDR, LRESULT* pResult);
 
 	DECLARE_MESSAGE_MAP()
 

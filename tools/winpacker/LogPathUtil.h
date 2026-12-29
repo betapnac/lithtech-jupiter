@@ -14,5 +14,6 @@ bool	EnsureLogDirectoryExists(const CString& sDirPath);
 CString	CreateUniqueLogSubdir(const CString& sParentDir, const CString& sBaseName);
 void	PruneOldLogSubdirs(const CString& sParentDir, int nMaxKeep);
 void	OpenLogFolderInExplorer(HWND hWnd, const CString& sPreferredDir, const CString& sFallbackDir);
+bool	LaunchDatViewer(HWND hWnd, const CString& sDatPath, const CString& sProjectDir);
 
 #endif // __LOGPATHUTIL_H__
