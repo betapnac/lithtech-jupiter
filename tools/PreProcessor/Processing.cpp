@@ -37,7 +37,10 @@
 #include "ApplyRenderGroups.h"
 #include "PreProcLogger.h"
 #include "ipackeroutput.h"
+#include <ctype.h>
 #include <float.h>
+#include <string>
+#include <vector>
 
 //number of plane lists to use for finding coplanar planes' hash table
 #define NUM_PLANE_LISTS		128
@@ -863,6 +866,213 @@ static bool CreatePhysicsBSPs(
 }
 
 
+static bool IsSkyTexturePath(const char *pszTexName)
+{
+	if (!pszTexName || !pszTexName[0])
+		return false;
+
+	std::string lower;
+	for (const char *p = pszTexName; *p; ++p)
+		lower.push_back((char)tolower((unsigned char)*p));
+
+	if (lower.compare(0, 4, "sky\\") == 0 || lower.compare(0, 4, "sky/") == 0)
+		return true;
+	return (lower.find("\\sky\\") != std::string::npos) || (lower.find("/sky/") != std::string::npos);
+}
+
+static void SetBrushBoolProp(CEditBrush *pBrush, const char *pszName, bool bVal)
+{
+	if (!pBrush)
+		return;
+	CBoolProp *pProp = (CBoolProp*)pBrush->m_PropList.GetMatchingProp(pszName, PT_BOOL);
+	if (pProp)
+		pProp->SetValue(bVal);
+}
+
+// dat2lta85 writes default Lightmap + black AmbientLight on WorldModels referenced by SkyPointer
+// (unlike DemoSkyWorldModel, where it restores Gouraud + bright AmbientLight). Normalize those
+// unlit skybox WorldModels back to unlit Gouraud so recompiled sky layers do not bake dark shadows.
+static void NormalizeDecompiledSkyPointerWorldModels(CEditRegion *pRegion, CMoArray<CWorldModelDef*> &worldModels)
+{
+	if (!pRegion || worldModels.GetSize() <= 1)
+		return;
+
+	std::vector<std::string> skyTargets;
+	std::vector<LTVector> lightPositions;
+
+	for (uint32 oi = 0; oi < pRegion->m_Objects.GetSize(); ++oi)
+	{
+		CBaseEditObj *pObj = pRegion->m_Objects[oi];
+		if (!pObj)
+			continue;
+		const char *pszClass = pObj->GetClassName();
+		if (!pszClass)
+			continue;
+
+		if (stricmp(pszClass, "SkyPointer") == 0)
+		{
+			CStringProp *pTargetProp = (CStringProp*)pObj->m_PropList.GetMatchingProp("SkyObjectName", PT_STRING);
+			if (pTargetProp && pTargetProp->GetString() && pTargetProp->GetString()[0] != '\0')
+			{
+				skyTargets.push_back(pTargetProp->GetString());
+			}
+		}
+		else if (stricmp(pszClass, "Light") == 0 ||
+				 stricmp(pszClass, "DirLight") == 0 ||
+				 stricmp(pszClass, "ObjectLight") == 0)
+		{
+			lightPositions.push_back(pObj->GetPos());
+		}
+	}
+
+	if (skyTargets.empty())
+		return;
+
+	for (uint32 wi = 0; wi < worldModels.GetSize(); ++wi)
+	{
+		CWorldModelDef *pWM = worldModels[wi];
+		if (!pWM || (pWM->m_WorldInfoFlags & WIF_MAINWORLD) || pWM->m_Brushes.GetSize() == 0)
+			continue;
+
+		bool bIsSkyTarget = false;
+		for (size_t si = 0; si < skyTargets.size(); ++si)
+		{
+			if (stricmp(pWM->m_WorldName, skyTargets[si].c_str()) == 0)
+			{
+				bIsSkyTarget = true;
+				break;
+			}
+		}
+		if (!bIsSkyTarget)
+			continue;
+
+		bool bEligible = true;
+		bool bHasSkyTex = false;
+		LTVector vMin(1e30f, 1e30f, 1e30f);
+		LTVector vMax(-1e30f, -1e30f, -1e30f);
+
+		for (uint32 bi = 0; bi < pWM->m_Brushes.GetSize() && bEligible; ++bi)
+		{
+			CEditBrush *pBrush = pWM->m_Brushes[bi];
+			if (!pBrush)
+			{
+				bEligible = false;
+				break;
+			}
+
+			CStringProp *pTypeProp = (CStringProp*)pBrush->m_PropList.GetMatchingProp("Type", PT_STRING);
+			if (pTypeProp && pTypeProp->GetString() && stricmp(pTypeProp->GetString(), "Normal") != 0)
+			{
+				bEligible = false;
+				break;
+			}
+
+			CStringProp *pLightProp = (CStringProp*)pBrush->m_PropList.GetMatchingProp("Lighting", PT_STRING);
+			if (!pLightProp || !pLightProp->GetString() || stricmp(pLightProp->GetString(), "Lightmap") != 0)
+			{
+				bEligible = false;
+				break;
+			}
+
+			CBaseProp *pAmbProp = pBrush->m_PropList.GetProp("AmbientLight");
+			if (pAmbProp && ((pAmbProp->GetType() == PT_COLOR) || (pAmbProp->GetType() == PT_VECTOR)))
+			{
+				const LTVector &vAmb = ((CVectorProp*)pAmbProp)->m_Vector;
+				if (vAmb.x > 0.5f || vAmb.y > 0.5f || vAmb.z > 0.5f)
+				{
+					bEligible = false;
+					break;
+				}
+			}
+
+			const char *kLightFlags[4] = { "ClipLight", "ReceiveLight", "ReceiveShadows", "ReceiveSunlight" };
+			for (int fi = 0; fi < 4; ++fi)
+			{
+				CBoolProp *pBoolProp = (CBoolProp*)pBrush->m_PropList.GetMatchingProp(kLightFlags[fi], PT_BOOL);
+				if (pBoolProp && !pBoolProp->m_Value)
+				{
+					bEligible = false;
+					break;
+				}
+			}
+			if (!bEligible)
+				break;
+
+			for (uint32 vi = 0; vi < pBrush->m_Points.GetSize(); ++vi)
+			{
+				const LTVector &pt = pBrush->m_Points[vi];
+				VEC_MIN(vMin, vMin, pt);
+				VEC_MAX(vMax, vMax, pt);
+			}
+
+			for (uint32 pi = 0; pi < pBrush->m_Polies.GetSize(); ++pi)
+			{
+				CEditPoly *pPoly = pBrush->m_Polies[pi];
+				if (!pPoly)
+					continue;
+				const char *pszTex = pPoly->GetTexture(0).m_pTextureName;
+				if (!pszTex || !pszTex[0] || stricmp(pszTex, "Default") == 0)
+					continue;
+				if (IsSkyTexturePath(pszTex))
+				{
+					bHasSkyTex = true;
+				}
+				else
+				{
+					char baseTex[MAX_PATH];
+					CHelpers::ExtractNames(pszTex, NULL, baseTex, NULL, NULL);
+					if (stricmp(baseTex, "invisible.dtx") != 0)
+					{
+						bEligible = false;
+						break;
+					}
+				}
+			}
+		}
+
+		if (!bEligible || !bHasSkyTex)
+			continue;
+
+		const LTVector vMargin(64.0f, 64.0f, 64.0f);
+		const LTVector vBoxMin = vMin - vMargin;
+		const LTVector vBoxMax = vMax + vMargin;
+		bool bHasLocalLight = false;
+		for (size_t li = 0; li < lightPositions.size(); ++li)
+		{
+			const LTVector &lp = lightPositions[li];
+			if (lp.x >= vBoxMin.x && lp.x <= vBoxMax.x &&
+				lp.y >= vBoxMin.y && lp.y <= vBoxMax.y &&
+				lp.z >= vBoxMin.z && lp.z <= vBoxMax.z)
+			{
+				bHasLocalLight = true;
+				break;
+			}
+		}
+		if (bHasLocalLight)
+			continue;
+
+		for (uint32 bi = 0; bi < pWM->m_Brushes.GetSize(); ++bi)
+		{
+			CEditBrush *pBrush = pWM->m_Brushes[bi];
+			CStringProp *pLightProp = (CStringProp*)pBrush->m_PropList.GetMatchingProp("Lighting", PT_STRING);
+			if (pLightProp)
+				pLightProp->SetString("Gouraud");
+
+			SetBrushBoolProp(pBrush, "ClipLight", false);
+			SetBrushBoolProp(pBrush, "CastShadowMesh", false);
+			SetBrushBoolProp(pBrush, "ReceiveLight", false);
+			SetBrushBoolProp(pBrush, "ReceiveShadows", false);
+			SetBrushBoolProp(pBrush, "ReceiveSunlight", false);
+
+			CBaseProp *pAmbProp = pBrush->m_PropList.GetProp("AmbientLight");
+			if (pAmbProp && ((pAmbProp->GetType() == PT_COLOR) || (pAmbProp->GetType() == PT_VECTOR)))
+				((CVectorProp*)pAmbProp)->SetVector(LTVector(255.0f, 255.0f, 255.0f));
+		}
+
+		DrawStatusText(eST_Normal, "Normalized unlit SkyPointer skybox WorldModel '%s' to Gouraud (255,255,255)", pWM->m_WorldName);
+	}
+}
+
 // Creates the initial CPreMainWorld from the list of world models.
 static bool ImportGeometry(
 	CEditRegion *pRegion, 
@@ -1126,6 +1336,7 @@ bool DoProcessing(CProcessorGlobs *pGlobs)
 
 			CMoArray<CWorldModelDef*> worldModels;
 			FindWorldModels(g_InputRegion, worldModels);
+			NormalizeDecompiledSkyPointerWorldModels(g_InputRegion, worldModels);
 
 			ActivateTask("Import Geometry");
 			if(!ImportGeometry(g_InputRegion, worldModels, &world))

@@ -1447,41 +1447,80 @@ void CDatRenderer::RenderWorldScene(
 	const bool useFog = opts.enableFog && m_pWorld->fogEnabled && !opts.wireframe && (opts.viewMode != eView_LightmapOnly);
 	m_pDevice->SetRenderState(D3DRS_FOGENABLE, FALSE);
 
-	// 1. Skybox pass (DemoSkyWorldModel)
+	// 1. Skybox pass (DemoSkyWorldModel and SkyPointer WorldModels rendered per-layer so multi-pass lightmaps never cross-blend)
 	if (opts.showSkybox && !opts.wireframe)
 	{
-		std::vector<SGpuBlock*> skyBlocks;
+		std::vector<SGpuWorldModel*> opaqueSkyWMs;
+		std::vector<SGpuWorldModel*> translucentSkyWMs;
 		for (size_t wi = 0; wi < m_WorldModels.size(); ++wi)
 		{
 			SGpuWorldModel &wm = m_WorldModels[wi];
-			if (!wm.isSky || !wm.visible)
+			if (!wm.isSky || !wm.visible || wm.blocks.empty())
 				continue;
-			for (size_t bi = 0; bi < wm.blocks.size(); ++bi)
-				skyBlocks.push_back(&wm.blocks[bi]);
+			if (wm.translucent)
+				translucentSkyWMs.push_back(&wm);
+			else
+				opaqueSkyWMs.push_back(&wm);
 		}
 
-		if (!skyBlocks.empty())
+		bool dirtySkyZ = false;
+		std::vector<SGpuBlock*> wmBlocks;
+		for (size_t si = 0; si < opaqueSkyWMs.size(); ++si)
 		{
-			LTVector skyCenter(0.0f, 0.0f, 0.0f);
-			for (size_t wi = 0; wi < m_WorldModels.size(); ++wi)
+			SGpuWorldModel *pWM = opaqueSkyWMs[si];
+			wmBlocks.clear();
+			wmBlocks.reserve(pWM->blocks.size());
+			for (size_t bi = 0; bi < pWM->blocks.size(); ++bi)
 			{
-				if (m_WorldModels[wi].isSky && m_WorldModels[wi].visible)
-				{
-					skyCenter = m_WorldModels[wi].center;
-					break;
-				}
+				if (pWM->blocks[bi].triCount > 0)
+					wmBlocks.push_back(&pWM->blocks[bi]);
 			}
-			SetCameraMatrices(skyCenter, right, up, forward, fovDeg, 20000.0f, aspectOverride, 4.0f);
+			if (wmBlocks.empty())
+				continue;
 
-			m_pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-			m_pDevice->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+			if (dirtySkyZ)
+				m_pDevice->Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+
+			SetCameraMatrices(pWM->center, right, up, forward, fovDeg, 20000.0f, aspectOverride, 4.0f);
+			m_pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+			m_pDevice->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
 
 			if (opts.viewMode == eView_LightmapOnly)
-				DrawBlocksLightmapOnly(skyBlocks, opts);
+				DrawBlocksLightmapOnly(wmBlocks, opts);
 			else if (opts.viewMode == eView_TexturedUnlit)
-				DrawBlocksUnlitOrWire(skyBlocks, opts, false);
+				DrawBlocksUnlitOrWire(wmBlocks, opts, false);
 			else
-				DrawBlocksTexturedLightmap(skyBlocks, opts, false, false);
+				DrawBlocksTexturedLightmap(wmBlocks, opts, false, false);
+
+			dirtySkyZ = true;
+		}
+
+		if (dirtySkyZ)
+			m_pDevice->Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+
+		if (!translucentSkyWMs.empty() && opts.viewMode != eView_LightmapOnly)
+		{
+			m_pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+			m_pDevice->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+			for (size_t si = 0; si < translucentSkyWMs.size(); ++si)
+			{
+				SGpuWorldModel *pWM = translucentSkyWMs[si];
+				wmBlocks.clear();
+				wmBlocks.reserve(pWM->blocks.size());
+				for (size_t bi = 0; bi < pWM->blocks.size(); ++bi)
+				{
+					if (pWM->blocks[bi].triCount > 0)
+						wmBlocks.push_back(&pWM->blocks[bi]);
+				}
+				if (wmBlocks.empty())
+					continue;
+
+				SetCameraMatrices(pWM->center, right, up, forward, fovDeg, 20000.0f, aspectOverride, 4.0f);
+				if (opts.viewMode == eView_TexturedUnlit)
+					DrawBlocksUnlitOrWire(wmBlocks, opts, false);
+				else
+					DrawBlocksTexturedLightmap(wmBlocks, opts, true, pWM->additive);
+			}
 		}
 	}
 
