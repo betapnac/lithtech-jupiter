@@ -364,3 +364,41 @@ target_link_libraries(DatViewer
 set_target_properties(DatViewer PROPERTIES
 	COMPILE_DEFINITIONS "WIN32;_WINDOWS;BDEFS_WINDOWS_H;BDEFS_SIM"
 	LINK_FLAGS "/NODEFAULTLIB:LIBC /SAFESEH:NO /LARGEADDRESSAWARE")
+
+# ---------------------------------------------------------------------------
+# 6. DtxView.exe (Modern Direct3D 9 + Dear ImGui .DTX Texture Viewer)
+# ---------------------------------------------------------------------------
+add_executable(DtxView WIN32
+	"${LT_ROOT}/tools/DtxView/main.cpp"
+	"${LT_ROOT}/tools/DtxView/DtxApp.cpp"
+	"${LT_ROOT}/tools/DtxView/DtxImage.cpp"
+	"${LT_ROOT}/tools/DtxView/DtxExporter.cpp"
+	"${LT_ROOT}/tools/DtxView/DtxRenderer.cpp"
+	"${LT_ROOT}/tools/DtxView/DtxView.rc"
+	"${LT_ROOT}/tools/DtxView/res/DtxView.manifest"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/imgui.cpp"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/imgui_draw.cpp"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/imgui_tables.cpp"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/imgui_widgets.cpp"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/backends/imgui_impl_win32.cpp"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/backends/imgui_impl_dx9.cpp")
+target_include_directories(DtxView PRIVATE
+	"${LT_ROOT}/tools/DtxView"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui"
+	"${LT_ROOT}/tools/DtxView/third_party/imgui/backends"
+	"${LT_ROOT}/tools/shared/engine"
+	"${LT_ROOT}/sdk/inc")
+target_link_libraries(DtxView
+	d3d9
+	d3dcompiler
+	windowscodecs
+	dwmapi
+	comdlg32
+	shell32
+	ole32
+	imm32)
+set_target_properties(DtxView PROPERTIES
+	CXX_STANDARD 17
+	CXX_STANDARD_REQUIRED ON
+	COMPILE_DEFINITIONS "WIN32;_WINDOWS;NOMINMAX"
+	LINK_FLAGS "/SAFESEH:NO /LARGEADDRESSAWARE")

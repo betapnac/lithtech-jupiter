@@ -20,7 +20,7 @@
 
 
 	// Current largest texture size allowed.
-	#define MAX_DTX_SIZE		1024
+	#define MAX_DTX_SIZE		8192
 
 	// Maximum number of mipmaps in a texture.
 	#define MAX_DTX_MIPMAPS		8
